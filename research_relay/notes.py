@@ -352,10 +352,18 @@ def commit(repo, paths, message):
         staged_after = git(path, "diff", "--cached", "--name-only")
         if not staged_after:
             return {"status": "unchanged", "notes": str(path)}
+        staged_files = staged_after.splitlines()
         # A failed Git hook/identity check intentionally leaves the draft and index intact.
         git(path, "commit", "-m", message)
-        return {"status": "committed", "notes": str(path), "commit": git(path, "rev-parse", "HEAD"),
-                "remaining": git(path, "status", "--short"), "pushed": False}
+        result = {"status": "committed", "notes": str(path), "commit": git(path, "rev-parse", "HEAD"),
+                  "remaining": git(path, "status", "--short"), "pushed": False}
+        if "RESEARCH.md" in staged_files:
+            from . import lint as notes_lint  # local import avoids circular dependency with links.py
+            try:
+                result["lint_warnings"] = notes_lint.lint_worktree(path)["warnings"]
+            except (RelayError, OSError, ValueError):
+                result["lint_warnings"] = []
+        return result
 
 
 def _contained(home, commit, branch):

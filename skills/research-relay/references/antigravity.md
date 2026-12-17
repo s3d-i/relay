@@ -62,9 +62,13 @@ and live headless sessions (`agy -p`) whose hooks logged their payloads and tran
   for 600,000), `SessionStart` states that compaction is not hook-blocked, and a sharp drop in
   observed usage (>= 25% of ceiling and < 50% of prior usage) injects a suspected-compaction
   recovery and closeout notice.
-- Antigravity hook payloads carry no `agent_id` field. Subagents run as separate conversations
-  with their own `conversationId` and `transcriptPath`, so they fire hooks independently and keep
-  separate session state without overwriting the main thread's state.
+- Antigravity hook payloads carry no guaranteed `agent_id` field, and subagents run as separate
+  conversations with their own `conversationId` and `transcriptPath`. relay detects subagents via
+  payload keys (`parentConversationId`, `agentId`, `isSubagent`, `role == "subagent"`),
+  `RELAY_ROLE=subagent`, and first-16-KiB transcript marker inspection (cached as `is_subagent` in
+  session state once observed) so `PreInvocation` injects 0 tokens into subagents. Because
+  `SessionStart` can fire before step 1 is written to the transcript, relay prefixes `SessionStart`
+  with a one-line main-thread guard.
 - `.agents/hooks.json` and real skill directories under `.agent/skills/` are loaded even when
   listed in `.gitignore`.
 
@@ -72,6 +76,7 @@ and live headless sessions (`agy -p`) whose hooks logged their payloads and tran
 
 - Reminders arrive before model invocations as injected system messages. Follow
   [SKILL.md, Context reminders](../SKILL.md#4-context-reminders).
-- In auto-research mode: spawn every subagent with fresh context (`invoke_subagent` without
-  inheriting conversation history, or `swarm` `add` without `fork`); do not run `/compact`
+- In auto-research mode: start every worker with fresh context using the workspace's configured
+  delegation tool (when none is configured: Claude Code non-fork subagent; Codex `spawn_agent` with
+  `fork_turns: "none"`; Antigravity `invoke_subagent`/`swarm` without `fork`); do not run `/compact`
   (compaction is not hook-blocked on Antigravity); follow [auto-research](autoresearch.md).

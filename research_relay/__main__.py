@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from . import __version__, backends, hooks, install, links, notes, policy
+from . import __version__, backends, hooks, install, links, lint, notes, policy
 from .state import RelayError, runtime_dir
 
 
@@ -42,9 +42,9 @@ def parser():
     q.add_argument("--agent", required=True, **agent)
     q.add_argument("--repo", help="the repository the hook belongs to (default: $CLAUDE_PROJECT_DIR for claude, "
                                   "else the payload cwd)")
-    q = sub.add_parser("notes", help="init | status | links | commit on the relay-notes worktree; attach | detach "
-                                     "to keep this repository's notes in another repository")
-    q.add_argument("action", choices=("init", "status", "links", "commit", "attach", "detach"))
+    q = sub.add_parser("notes", help="init | status | links | lint | commit on the relay-notes worktree; "
+                                     "attach | detach to keep this repository's notes in another repository")
+    q.add_argument("action", choices=("init", "status", "links", "lint", "commit", "attach", "detach"))
     q.add_argument("--repo", default=".")
     q.add_argument("--to", metavar="REPO", help="attach: the repository that holds the notes (default: --repo)")
     q.add_argument("--branch", help="attach: the notes branch there, ending in relay-notes "
@@ -55,6 +55,7 @@ def parser():
     q.add_argument("--from", dest="source", metavar="REF",
                    help="init: continue this existing notes branch (e.g. origin/relay-notes) under your own name")
     q.add_argument("--fresh", action="store_true", help="init: start empty although notes branches exist")
+    q.add_argument("--strict", action="store_true", help="lint: exit 1 if any hygiene warnings are found")
     return p
 
 
@@ -85,6 +86,8 @@ def switch_on(args):
 def notes_command(args):
     if (args.to or args.branch) and args.action != "attach":
         raise RelayError("--to and --branch belong to notes attach.")
+    if args.strict and args.action != "lint":
+        raise RelayError("--strict belongs to notes lint.")
     if args.action == "attach":
         return notes.attach(args.repo, args.to, args.branch)
     if args.action == "detach":
@@ -100,6 +103,11 @@ def notes_command(args):
         if len(args.path) > 1:
             raise RelayError("Query one notes file at a time with --path.")
         return links.neighborhood(path, args.path[0] if args.path else "RESEARCH.md")
+    if args.action == "lint":
+        path = notes.locate(args.repo)
+        if path is None:
+            raise RelayError("No notes worktree. Run notes status/init first.")
+        return lint.lint_worktree(path)
     return notes.commit(args.repo, args.path, args.message)
 
 
@@ -138,6 +146,8 @@ def main(argv=None):
             code = 0 if value["active"] else 2
         else:
             value = notes_command(args)
+            if args.cmd == "notes" and args.action == "lint" and args.strict and not value["ok"]:
+                code = 1
         print(json.dumps(value, ensure_ascii=False, indent=2))
     except (RelayError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

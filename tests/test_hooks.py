@@ -394,6 +394,120 @@ class HookTests(HookCase):
         out = self.run_hook(payload, "--repo", self.repo, agent="antigravity")
         self.assertIn("RESEARCH.md", out["injectSteps"][0]["systemMessage"]["systemMessage"])
 
+    def test_antigravity_subagent_detection_by_payload_and_env(self):
+        self.write(antigravity_lines(FINAL))
+        cases = [
+            {"parentConversationId": "parent-1"},
+            {"agentId": "worker-9"},
+            {"isSubagent": True},
+            {"role": "subagent"},
+        ]
+        for idx, extra in enumerate(cases):
+            with self.subTest(extra=extra):
+                cid = f"sub-payload-{idx}"
+                for event in ("SessionStart", "PreInvocation"):
+                    self.assertEqual(self.agy_hook(event, conversationId=cid, **extra), {})
+                self.assertFalse((self.runtime / "sessions" / f"{cid}.json").exists())
+
+        old_role = os.environ.get("RELAY_ROLE")
+        os.environ["RELAY_ROLE"] = "subagent"
+        try:
+            for event in ("SessionStart", "PreInvocation"):
+                self.assertEqual(self.agy_hook(event, conversationId="sub-env"), {})
+        finally:
+            if old_role is None:
+                os.environ.pop("RELAY_ROLE", None)
+            else:
+                os.environ["RELAY_ROLE"] = old_role
+        self.assertFalse((self.runtime / "sessions" / "sub-env.json").exists())
+
+    def test_antigravity_subagent_detection_by_transcript_and_caching(self):
+        from unittest.mock import patch
+
+        markers = (
+            "<subagent_reminder>do work</subagent_reminder>",
+            "You are running as a subagent for this task.",
+            "Act as a delegated subagent to verify tests.",
+            "> **Subagent notice:** follow the brief.",
+            "Delegated task: run checks.",
+        )
+        for idx, marker in enumerate(markers):
+            with self.subTest(marker=marker):
+                cid = f"sub-tx-{idx}"
+                tx = self.repo.parent / f"{cid}.jsonl"
+                # SessionStart before transcript exists gets the 1-line guard and does not cache False.
+                start = self.agy_text("SessionStart", conversationId=cid, transcriptPath=str(tx))
+                self.assertTrue(start.startswith(antigravity.SESSION_GUARD))
+                self.assertNotIn("is_subagent", policy.session(self.runtime, cid))
+                # Transcript is written with subagent marker before PreInvocation #0 (even past FINAL tokens).
+                tx.write_text("".join(json.dumps(line) + "\n" for line in [
+                    {"step_index": 0, "type": "USER_INPUT", "content": marker},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
+                     "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
+                ]))
+                # PreInvocation #0 detects subagent, caches is_subagent=True, injects 0 tokens.
+                self.assertEqual(self.agy_hook("PreInvocation", conversationId=cid, transcriptPath=str(tx)), {})
+                self.assertTrue(policy.session(self.runtime, cid)["is_subagent"])
+                # Subsequent PreInvocations do not re-read the transcript head.
+                with patch.object(antigravity, "detect_subagent", side_effect=AssertionError("should be cached")):
+                    self.assertEqual(self.agy_hook("PreInvocation", conversationId=cid, transcriptPath=str(tx)), {})
+
+    def test_antigravity_main_thread_caches_false_and_reads_full_sibling(self):
+        from unittest.mock import patch
+
+        # Main thread transcript caches is_subagent=False once checked, never re-reading head.
+        tx_main = self.repo.parent / "main_tx.jsonl"
+        tx_main.write_text("".join(json.dumps(line) + "\n" for line in [
+            {"step_index": 0, "type": "USER_INPUT", "content": "Help me inspect the build."},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 1000,
+             "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
+        ]))
+        self.agy_text("SessionStart", conversationId="main-1", transcriptPath=str(tx_main))
+        self.assertFalse(policy.session(self.runtime, "main-1")["is_subagent"])
+        with patch.object(antigravity, "detect_subagent", side_effect=AssertionError("should be cached")):
+            first = self.agy_text("PreInvocation", conversationId="main-1", transcriptPath=str(tx_main))
+            self.assertTrue(first.startswith("research-relay human feedback"))
+
+        # Compact transcript.jsonl falls back to sibling transcript_full.jsonl for marker detection.
+        sub_dir = self.repo.parent / "sub-sibling"
+        sub_dir.mkdir()
+        (sub_dir / "transcript.jsonl").write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "truncated"}) + "\n")
+        (sub_dir / "transcript_full.jsonl").write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Subagent notice: worker"}) + "\n"
+        )
+        parsed = antigravity.parse_payload({
+            "hookEventName": "PreInvocation",
+            "conversationId": "sub-sib",
+            "transcriptPath": str(sub_dir / "transcript.jsonl"),
+        })
+        self.assertEqual(parsed["agent_id"], "sub-sib")
+
+    def test_turn0_hook_byte_budget_under_1200_bytes(self):
+        from research_relay import autoresearch, rhizome
+
+        project = "/Users/example/workspace/project"
+        where = {"home": "/Users/example/workspace/notes-home", "branch": "user/relay-notes", "reachable": True}
+        session_start = "\n\n".join([
+            antigravity.SESSION_GUARD,
+            rhizome.session(project),
+            rhizome.located(where, project),
+            autoresearch.session(False),
+        ])
+        combined = session_start + "\n\n" + rhizome.FEEDBACK
+        self.assertLessEqual(len(combined.encode("utf-8")), 1200,
+                             f"Combined Turn-0 hooks exceeded 1200 B: {len(combined.encode('utf-8'))} B")
+        for required in (
+            "relay notes status --repo",
+            "user/relay-notes",
+            "undecided",
+            "Rule-of-3",
+            "fresh-context",
+            "no /compact",
+            "provenance",
+            "artifacts/private/human-inputs/",
+        ):
+            self.assertIn(required, combined)
+
 
 if __name__ == "__main__":
     unittest.main()

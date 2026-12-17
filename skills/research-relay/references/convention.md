@@ -26,6 +26,10 @@ The entry point holds what a reader needs to choose where to go: claims in one l
 
 The entry point keeps no change log and no session summaries, and adding to it prunes something. Aim for a file that reads in a few minutes.
 
+### Durability test and entry-point hygiene
+
+Before adding a detail to `RESEARCH.md` or a standing note, apply the durability test: *"Would I include this in a prompt for a different task?"* Keep `RESEARCH.md <= 10 KB` (~90 lines, max line `<= 350` chars). Keep ephemeral operational state — running PIDs, ports, temporary `/tmp/` paths, and live log tails — in a separate operational file (e.g., `RUNNING.md`), never inside `RESEARCH.md`. Keep multi-clause tactical `Next:` tuning checklists out of `RESEARCH.md` (they belong in linked task materials or working drafts). Periodically prune or archive superseded materials under `artifacts/archive/`. Run `relay notes lint --repo <repo>` to surface size bloat, operational noise, broken relative links, and orphaned active artifacts as non-blocking warnings.
+
 ### Anchors
 
 Give a stable anchor to each statement other materials will need to cite: a problem-map node, an observation, a hypothesis, a decision. Write it as `<a id="..."></a>` before the statement, since heading text changes and explicit ids do not. Ids are lowercase kebab-case, never reused and never renamed; when a claim is superseded, keep its anchor and say what replaced it. Lead an anchored claim with what it is, how it stands and when that was judged, for example `**Hypothesis, open, 2026-09-29.**`. The words are free; no fixed vocabulary of kinds or statuses applies outside the problem map. Cite claims by anchor, not by file, so a reader lands on the statement and its grounds.

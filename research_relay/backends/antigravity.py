@@ -18,6 +18,16 @@ HOOK_EVENTS = ("SessionStart", "PreInvocation")
 REPORTS_WINDOW = False  # transcripts log token counts but not the context window; the policy supplies it
 DEFAULT_WARN_FRACTION = 0.5  # no PreCompact hook: fire closeout earlier (500K on a 1M window) before auto-compaction
 USAGE_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
+SESSION_GUARD = "Main thread only (if you are a delegated subagent, ignore this and follow your caller's brief)."
+SUBAGENT_HEAD_BYTES = 16 * 1024
+SUBAGENT_MARKERS = (
+    "<subagent_reminder>",
+    "You are running as a subagent",
+    "delegated subagent",
+    "Subagent notice:",
+    "Delegated task",
+)
+_SUBAGENT_MARKERS_FOLDED = tuple(marker.casefold() for marker in SUBAGENT_MARKERS)
 
 
 def hooks_file(repo):
@@ -215,15 +225,76 @@ def uninstall_skill(repo, skill_src):
     return target, None
 
 
-def parse_payload(payload):
+def _payload_subagent_id(payload):
+    session_id = payload.get("conversationId")
+    if payload.get("parentConversationId"):
+        return str(payload.get("agentId") or session_id or payload["parentConversationId"])
+    if payload.get("agentId"):
+        return str(payload["agentId"])
+    if payload.get("isSubagent") is True:
+        return str(session_id or "subagent")
+    role = payload.get("role")
+    if isinstance(role, str) and role.strip().casefold() == "subagent":
+        return str(session_id or "subagent")
+    if os.environ.get("RELAY_ROLE", "").strip().casefold() == "subagent":
+        return str(session_id or "subagent")
+    return None
+
+
+def _read_transcript_head(transcript_path):
+    if not transcript_path or not isinstance(transcript_path, (str, os.PathLike)):
+        return None
+    path = Path(transcript_path)
+    candidates = [path]
+    # Compact transcript.jsonl truncates long USER_INPUT prompts; prefer sibling transcript_full.jsonl when present.
+    if path.name == "transcript.jsonl":
+        full = path.with_name("transcript_full.jsonl")
+        if full.is_file():
+            candidates = [full, path]
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            with candidate.open("rb") as src:
+                raw = src.read(SUBAGENT_HEAD_BYTES)
+        except OSError:
+            continue
+        if raw:
+            return raw.decode("utf-8", errors="replace")
+    return None
+
+
+def detect_subagent(payload):
+    """Inspect the first 16 KiB of the transcript for subagent markers.
+
+    Returns True (subagent), False (confirmed main thread), or None (transcript not ready yet).
+    """
+    head = _read_transcript_head(payload.get("transcript_path"))
+    if not head:
+        return None
+    folded = head.casefold()
+    if any(marker in folded for marker in _SUBAGENT_MARKERS_FOLDED):
+        return True
+    if payload.get("event") == "SessionStart" and "USER_INPUT" not in head:
+        return None
+    return False
+
+
+def parse_payload(payload, *, inspect_transcript=True):
     workspaces = payload.get("workspacePaths")
     fallback_cwd = workspaces[0] if isinstance(workspaces, list) and workspaces else None
+    session_id = payload.get("conversationId")
+    transcript_path = payload.get("transcriptPath")
+    agent_id = _payload_subagent_id(payload)
+    if agent_id is None and inspect_transcript:
+        if detect_subagent({"event": payload.get("hookEventName"), "transcript_path": transcript_path}) is True:
+            agent_id = str(session_id or "subagent")
     return {
         "event": payload.get("hookEventName"),
-        "session_id": payload.get("conversationId"),
+        "session_id": session_id,
         "cwd": payload.get("cwd") or fallback_cwd,
-        "transcript_path": payload.get("transcriptPath"),
-        "agent_id": None,
+        "transcript_path": transcript_path,
+        "agent_id": agent_id,
         "source": None,
     }
 

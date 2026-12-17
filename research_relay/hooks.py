@@ -9,7 +9,13 @@ from .state import RelayError, lock
 
 def handle(payload, backend, repo=None):
     """`repo` is the repository the hook was installed in; without it (older hook commands) the payload cwd."""
-    parsed = backend.parse_payload(payload) if isinstance(payload, dict) else None
+    if isinstance(payload, dict):
+        if hasattr(backend, "detect_subagent"):
+            parsed = backend.parse_payload(payload, inspect_transcript=False)
+        else:
+            parsed = backend.parse_payload(payload)
+    else:
+        parsed = None
     event = parsed["event"] if parsed else None
     try:
         return _handle(parsed, backend, event, repo)
@@ -46,6 +52,16 @@ def _handle(payload, backend, event, repo):
     with lock(policy.session_path(runtime, session_id).with_suffix(".lock")):
         state = policy.session(runtime, session_id)
         before = copy.deepcopy(state)
+        if state.get("is_subagent") is True:
+            return {}
+        if state.get("is_subagent") is None and hasattr(backend, "detect_subagent"):
+            detected = backend.detect_subagent(payload)
+            if detected is True:
+                state["is_subagent"] = True
+                policy.save_session(runtime, session_id, state)
+                return {}
+            if detected is False:
+                state["is_subagent"] = False
         parts = _main_thread(payload, backend, event, active, auto, state, project, where)
         if state != before:
             policy.save_session(runtime, session_id, state)
@@ -64,7 +80,8 @@ def _main_thread(payload, backend, event, active, auto, state, project, where):
             context.replaced(state)
         if source == "compact":
             return [rhizome.COMPACTED] + _located(where, project) + ([autoresearch.COMPACTED] if auto else [])
-        return _session_text(backend, active, auto, project, where)
+        guard = getattr(backend, "SESSION_GUARD", None)
+        return ([guard] if guard else []) + _session_text(backend, active, auto, project, where)
     parts = []
     if told != current:
         if told and {**told, "notes": None} == {**current, "notes": None}:

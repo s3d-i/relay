@@ -1,21 +1,15 @@
 """The optional mode on top of the rhizome: compaction blocked, fresh-context subagents, closeout at the final reminder."""
 
 SESSION = (
-    "This repository is in auto-research mode. Compaction is blocked by hook, every subagent must start "
-    "with fresh context (never one that inherits this conversation), and the final context reminder asks "
-    "you to close out instead of continuing. The main thread aligns with the human, delegates bounded "
-    "work, reviews returned evidence and maintains the notes; it does not carry out substantive research "
-    "itself. Follow references/autoresearch.md in the skill."
+    "This repository is in auto-research mode. Compaction is blocked by hook; delegate to "
+    "fresh-context workers, escalate on Rule-of-3/complexity/wave breaches, and close out at "
+    "the final reminder. See references/autoresearch.md."
 )
 
 SESSION_UNBLOCKED = (
-    "This repository is in auto-research mode. Compaction is NOT blocked by hook on this agent: do not "
-    "run /compact, and begin closeout immediately when the final context reminder arrives (before "
-    "automatic compaction can trigger). Every subagent must start with fresh context (never one that "
-    "inherits this conversation), and the final context reminder asks you to close out instead of "
-    "continuing. The main thread aligns with the human, delegates bounded work, reviews returned evidence "
-    "and maintains the notes; it does not carry out substantive research itself. Follow "
-    "references/autoresearch.md in the skill."
+    "This repository is in auto-research mode. Compaction is NOT blocked by hook: no /compact; "
+    "delegate to fresh-context workers, escalate on Rule-of-3/complexity/wave breaches, and "
+    "close out at the final reminder. See references/autoresearch.md."
 )
 
 CLOSEOUT_BEFORE = (

@@ -10,21 +10,14 @@ import shlex
 MODE_NAMES = {"rhizome": "rhizome", "autoresearch": "auto-research"}
 
 SESSION = (
-    "research-relay keeps this repository's research notes as a rhizome: materials connected in any "
-    "direction, with no fixed hierarchy or reading order. RESEARCH.md is the way in, not a summary to "
-    "stop at. Run relay notes status --repo {project} to locate the notes worktree and branch, read RESEARCH.md, then "
-    "follow only the connections the current question needs and compose your own reading; the "
-    "research-relay skill ($research-relay) says how. If there are no notes yet, follow the skill's "
-    "initialization guidance. As you work, connect what is new (observations, results, hypotheses, "
-    "decisions, changes of direction) to the materials it supports, contradicts or reopens; context "
-    "reminders will prompt a check. Bring each item under Open for the human in RESEARCH.md dated a day "
-    "or more ago back to the human as a question that also offers to move it to the undecided bank."
+    "research-relay: rhizome notes via RESEARCH.md ($research-relay). "
+    "Run relay notes status --repo {project}, follow only needed links, connect updates in place, "
+    "and bring Open for the human items >=1d old back (offer undecided bank)."
 )
 
 LOCATED = (
-    "research-relay: this repository's notes are on branch {branch} of {home}, chosen with relay notes "
-    "attach. Read, write and commit them only there, through relay notes status and relay notes commit "
-    "with --repo {project}; other notes branches or worktrees you may come across are not these notes."
+    "Notes are on branch {branch} of {home} (chosen with relay notes attach); "
+    "use relay notes status/commit --repo {project} only there."
 )
 
 UNREACHABLE = (
@@ -51,14 +44,10 @@ UNMONITORED = (
 )
 
 FEEDBACK = (
-    "research-relay human feedback: Distinguish unsolicited human input from answers to agent questions "
-    "and option selections; option wording is the agent's, and UserPromptSubmit alone does not establish "
-    "provenance. Preserve originals only in Git-ignored artifacts/private/human-inputs/<session-id>.md, "
-    "one file per main session, with separately labelled agent context annotations (question, proposal, "
-    "code state, results). Interpret a selection within the question and options presented; never expand "
-    "authorization through a summary. Shareable notes hold decisions, interpretations and private "
-    "citations, not copies. Apply explicit stops immediately; a new idea does not by itself interrupt "
-    "active work. Briefly state your understanding and what you will do."
+    "research-relay human feedback: Separate unsolicited input from answers/selections (hooks "
+    "do not prove provenance; never widen scope via summaries). Save originals only in ignored "
+    "artifacts/private/human-inputs/<session-id>.md with context; cite privately in shareable "
+    "notes. Honor stops immediately."
 )
 
 CHECKPOINT = (
