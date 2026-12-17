@@ -432,11 +432,15 @@ class HookTests(HookCase):
                 {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
                  "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
             ],
-            # External orchestrator (e.g. T3 delegate_task): wrapper + [relay:subagent] in <user_request>.
+            # External orchestrator (e.g. T3 delegate_task): outer <USER_REQUEST> + long (>5 KiB)
+            # <t3_code_instructions> + inner <user_request> with orchestrator preamble + standalone [relay:subagent].
             [
                 {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
-                 "content": "<USER_REQUEST><t3_code_instructions>rules</t3_code_instructions>"
-                            "<user_request>[relay:subagent]\nRun verification.</user_request></USER_REQUEST>"},
+                 "content": "<USER_REQUEST>\n<t3_code_instructions>\n" + ("rules " * 1000)
+                            + "\n</t3_code_instructions>\n\n<user_request>\n"
+                            + "[The parent thread \"parent-1\" sent this message, not the user.]\n\n"
+                            + "Act as the review sub-agent for this task.\n\n[relay:subagent]\nRun verification.\n</user_request>"
+                            + "<runtime_info>info</runtime_info>\n</USER_REQUEST>"},
                 {"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": antigravity.SESSION_GUARD},
                 {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
                  "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
@@ -478,7 +482,7 @@ class HookTests(HookCase):
         tx_main.write_text("".join(json.dumps(line) + "\n" for line in [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
              "content": "<USER_REQUEST><t3_code_instructions>As a subagent...</t3_code_instructions>"
-                        "<user_request>Check the Delegated task and Subagent notice: for our delegated subagent.</user_request></USER_REQUEST>"},
+                        "<user_request>Explain [relay:subagent] and check the Delegated task and Subagent notice: for our delegated subagent.</user_request></USER_REQUEST>"},
             {"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": start},
             {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
              "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},

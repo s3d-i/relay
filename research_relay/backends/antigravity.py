@@ -23,7 +23,7 @@ SESSION_GUARD = "Main thread only (if you are a delegated worker, ignore this an
 SUBAGENT_HEAD_LINES = 12
 SUBAGENT_MAX_LINE_BYTES = 128 * 1024
 SUBAGENT_HEADER_SCAN_CHARS = 512
-SUBAGENT_HEADER_MARKERS = ("[relay:subagent]",)
+SUBAGENT_HEADER_LINES = frozenset({"[relay:subagent]"})
 SUBAGENT_TAG_MARKERS = ("<subagent_reminder>",)
 
 
@@ -273,15 +273,35 @@ def _read_transcript_steps(transcript_path):
     return []
 
 
+def _unwrap_leading_tag(text, tag):
+    """Unwrap a leading `<tag>...</tag>` envelope (case-insensitive) without scanning user prose."""
+    stripped = text.lstrip()
+    open_tag = f"<{tag}>"
+    if not stripped.casefold().startswith(open_tag):
+        return text
+    body_start = len(open_tag)
+    close_tag = f"</{tag}>"
+    end = stripped.casefold().find(close_tag, body_start)
+    return stripped[body_start:end] if end != -1 else stripped[body_start:]
+
+
+def _strip_leading_tag(text, tag):
+    """Remove a leading `<tag>...</tag>` wrapper block (e.g. `<t3_code_instructions>`) if present."""
+    stripped = text.lstrip()
+    open_tag = f"<{tag}>"
+    if not stripped.casefold().startswith(open_tag):
+        return text
+    close_tag = f"</{tag}>"
+    end = stripped.casefold().find(close_tag, len(open_tag))
+    return stripped[end + len(close_tag):] if end != -1 else text
+
+
 def _extract_user_body(content):
-    """Strip outer harness wrapper tags (e.g. <t3_code_instructions>) when <user_request> is present."""
-    lower = content.casefold()
-    start = lower.find("<user_request>")
-    if start == -1:
-        return content
-    body_start = start + len("<user_request>")
-    end = lower.find("</user_request>", body_start)
-    return content[body_start:end] if end != -1 else content[body_start:]
+    """Strip outer harness envelopes (`<USER_REQUEST>`, `<t3_code_instructions>`, inner `<user_request>`)."""
+    body = _unwrap_leading_tag(content, "user_request")
+    body = _strip_leading_tag(body, "t3_code_instructions")
+    body = _unwrap_leading_tag(body, "user_request")
+    return body
 
 
 def detect_subagent(payload):
@@ -299,8 +319,8 @@ def detect_subagent(payload):
         if step_type == "USER_INPUT":
             body = _extract_user_body(str(step.get("content") or ""))
             body_folded = body.casefold()
-            header_folded = body.lstrip()[:SUBAGENT_HEADER_SCAN_CHARS].casefold()
-            if any(marker in header_folded for marker in SUBAGENT_HEADER_MARKERS):
+            header_lines = [line.strip().casefold() for line in body.lstrip()[:SUBAGENT_HEADER_SCAN_CHARS].splitlines()]
+            if any(line in SUBAGENT_HEADER_LINES for line in header_lines):
                 return True
             if any(marker in body_folded for marker in SUBAGENT_TAG_MARKERS):
                 return True
