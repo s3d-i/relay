@@ -361,8 +361,8 @@ def commit(repo, paths, message):
             from . import lint as notes_lint  # local import avoids circular dependency with links.py
             try:
                 result["lint_warnings"] = notes_lint.lint_worktree(path)["warnings"]
-            except (RelayError, OSError, ValueError):
-                result["lint_warnings"] = []
+            except Exception as exc:  # noqa: BLE001  post-commit lint must never fail an already-committed write
+                result["lint_warnings"] = [{"code": "lint-error", "message": str(exc)}]
         return result
 
 

@@ -508,6 +508,89 @@ class HookTests(HookCase):
         })
         self.assertEqual(parsed["agent_id"], "sub-sib")
 
+    def test_antigravity_oversized_turn0_user_input_never_silences_main_thread(self):
+        # 1. Standalone oversized (>300 KiB, multi-chunk) Turn-0 USER_INPUT followed by PLANNER_RESPONSE:
+        # must drain line 0 cleanly and fail safe to False (never misclassify as subagent).
+        cid = "main-oversized-solo"
+        tx_solo = self.repo.parent / "solo_oversized.jsonl"
+        tx_solo.write_text("".join(json.dumps(line) + "\n" for line in [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "content": "Main thread prompt with huge paste: " + ("x" * (300 * 1024))},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
+             "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
+        ]))
+        self.assertIs(antigravity.detect_subagent({"transcriptPath": str(tx_solo)}), False)
+        self.agy_text("SessionStart", conversationId=cid, transcriptPath=str(tx_solo))
+        text = self.agy_text("PreInvocation", conversationId=cid, transcriptPath=str(tx_solo))
+        self.assertFalse(policy.session(self.runtime, cid)["is_subagent"])
+        self.assertIn("past the final reminder threshold", text)
+
+        # 2. transcript_full.jsonl with oversized >150 KiB line 0 falls back symmetrically to compact transcript.jsonl.
+        fb_main = self.repo.parent / "fb-main"
+        fb_main.mkdir()
+        (fb_main / "transcript_full.jsonl").write_text("".join(json.dumps(line) + "\n" for line in [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "main " + ("y" * (160 * 1024))},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
+             "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
+        ]))
+        (fb_main / "transcript.jsonl").write_text("".join(json.dumps(line) + "\n" for line in [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "main truncated"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
+             "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
+        ]))
+        self.assertIs(antigravity.detect_subagent({"transcript_path": str(fb_main / "transcript_full.jsonl")}), False)
+
+        fb_sub = self.repo.parent / "fb-sub"
+        fb_sub.mkdir()
+        (fb_sub / "transcript_full.jsonl").write_text("".join(json.dumps(line) + "\n" for line in [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "content": "[relay:subagent]\n" + ("z" * (160 * 1024))},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
+             "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
+        ]))
+        (fb_sub / "transcript.jsonl").write_text("".join(json.dumps(line) + "\n" for line in [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "[relay:subagent]\ntruncated"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
+             "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
+        ]))
+        self.assertIs(antigravity.detect_subagent({"transcript_path": str(fb_sub / "transcript_full.jsonl")}), True)
+
+    def test_antigravity_subagent_reminder_anchored_and_unicode_envelope_unwrap(self):
+        # Prose or diffs mentioning `<subagent_reminder>` later in USER_INPUT must NOT trigger subagent detection.
+        tx_prose = self.repo.parent / "main-subagent-reminder-prose.jsonl"
+        tx_prose.write_text(json.dumps({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "content": "<USER_REQUEST><t3_code_instructions>Rules</t3_code_instructions>\n"
+                       "<user_request>Audit fix: anchor `<subagent_reminder>` so diffs like\n"
+                       "+    <subagent_reminder>do not false-positive</subagent_reminder>\n"
+                       "never silence the main thread.</user_request></USER_REQUEST>",
+        }) + "\n")
+        self.assertIs(antigravity.detect_subagent({"transcript_path": str(tx_prose)}), False)
+
+        # Unicode casefold expansion (20x "ß"), literal </user_request> inside <t3_code_instructions>,
+        # and a second leading wrapper tag before <user_request>\n[relay:subagent] must unwrap cleanly.
+        tx_unicode = self.repo.parent / "sub-unicode-wrappers.jsonl"
+        tx_unicode.write_text(json.dumps({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "content": "<USER_REQUEST>\n"
+                       "<t3_code_instructions>\n" + ("ß" * 20) + " ﬁnd literal </user_request> example\n"
+                       "</t3_code_instructions>\n"
+                       "<harness_meta>ßß metadata</harness_meta>\n"
+                       "<user_request>\n[relay:subagent]\nExecute audit fixes.\n</user_request>\n"
+                       "<runtime_info>info</runtime_info>\n"
+                       "</USER_REQUEST>",
+        }) + "\n")
+        self.assertIs(antigravity.detect_subagent({"transcriptPath": str(tx_unicode)}), True)
+
+        # Leading <subagent_reminder> inside nested harness envelopes still detects True.
+        tx_tag = self.repo.parent / "sub-leading-tag.jsonl"
+        tx_tag.write_text(json.dumps({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "content": "<USER_REQUEST><t3_code_instructions>ß rules</t3_code_instructions>"
+                       "<user_request>\n<subagent_reminder>worker task</subagent_reminder>\n</user_request></USER_REQUEST>",
+        }) + "\n")
+        self.assertIs(antigravity.detect_subagent({"transcript_path": str(tx_tag)}), True)
+
     def test_turn0_hook_byte_budget_under_1200_bytes(self):
         from research_relay import autoresearch, rhizome
 

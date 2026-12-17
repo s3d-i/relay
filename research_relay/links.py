@@ -29,6 +29,11 @@ def _prose(text):
     lines, fence = [], None
     for line in text.splitlines(keepends=True):
         marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)', line)
+        if marker and fence is None:
+            run, tail = marker.groups()
+            # Inline code span (e.g. ```code``` text) closes on the same line: do not open a fenced block.
+            if run in tail or (run[0] == '`' and '`' in tail):
+                marker = None
         masked = bool(fence or marker or line.startswith(('    ', '\t')))
         if marker:
             run, tail = marker.groups()

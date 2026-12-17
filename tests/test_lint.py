@@ -90,6 +90,40 @@ class LintTests(RepoCase):
         self.assertEqual(res2["status"], "committed")
         self.assertNotIn("lint_warnings", res2)
 
+    def test_pid_controller_and_italicized_next_prose_do_not_trigger_operational_noise(self):
+        self.write(
+            "RESEARCH.md",
+            "\n".join([
+                "# Research",
+                "We tuned a PID controller for phase stability.",
+                "The *next* ablation compares A; B -> C, D, and E.",
+                "In the **next** stage, we evaluate X, Y, and Z.",
+            ]) + "\n",
+        )
+        result = lint.lint_worktree(self.notes)
+        self.assertTrue(result["ok"], result["warnings"])
+        self.assertEqual(result["metrics"]["operational_noise_count"], 0)
+
+    def test_inline_triple_backtick_does_not_mask_following_links(self):
+        self.write(
+            "RESEARCH.md",
+            "# Research\n\n```code``` see [first](artifacts/first.md)\n\nAnd [second](artifacts/second.md).\n",
+        )
+        self.write("artifacts/first.md", "# First\n")
+        self.write("artifacts/second.md", "# Second\n")
+        result = lint.lint_worktree(self.notes)
+        self.assertTrue(result["ok"], result["warnings"])
+        self.assertEqual(result["metrics"]["orphan_artifacts_count"], 0)
+
+    def test_commit_survives_unexpected_post_commit_lint_exception(self):
+        from unittest.mock import patch
+
+        self.write("RESEARCH.md", "# Research\n\nClean entry.\n")
+        with patch.object(lint, "lint_worktree", side_effect=RuntimeError("boom")):
+            res = notes.commit(self.repo, ["RESEARCH.md"], "Commit despite lint error")
+        self.assertEqual(res["status"], "committed")
+        self.assertEqual(res["lint_warnings"], [{"code": "lint-error", "message": "boom"}])
+
 
 if __name__ == "__main__":
     unittest.main()

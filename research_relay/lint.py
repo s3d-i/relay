@@ -11,8 +11,11 @@ MAX_ENTRY_BYTES = 10_240
 MAX_ENTRY_LINES = 100
 MAX_LINE_CHARS = 350
 
-_PID_RE = re.compile(r"\bPID(?:\s|[:=]\s*\d)")
-_NEXT_HEAD_RE = re.compile(r"(?:\*{1,2}Next:?\*{1,2}|^\s*(?:[-*]\s+)?\*{0,2}Next:\*{0,2})", re.IGNORECASE)
+_PID_RE = re.compile(r"\bPID(?:\s+|[:=]\s*)\d")
+_NEXT_HEAD_RE = re.compile(
+    r"(?:\*{1,2}Next:\*{1,2}|\*{1,2}Next\*{1,2}:|^\s*(?:[-*]\s+)?\*{0,2}Next:\*{0,2})",
+    re.IGNORECASE,
+)
 _MULTI_CLAUSE_RE = re.compile(r";|->|→|\(\s*[12]\s*\)|\b1\)\s")
 
 

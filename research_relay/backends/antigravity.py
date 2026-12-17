@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import sys
@@ -25,6 +26,9 @@ SUBAGENT_MAX_LINE_BYTES = 128 * 1024
 SUBAGENT_HEADER_SCAN_CHARS = 512
 SUBAGENT_HEADER_LINES = frozenset({"[relay:subagent]"})
 SUBAGENT_TAG_MARKERS = ("<subagent_reminder>",)
+_LEADING_WRAPPER_RE = re.compile(r"<([a-z0-9_]+)>", re.IGNORECASE | re.ASCII)
+_PRESERVED_LEADING_TAGS = frozenset({"user_request", "subagent_reminder"})
+_MAX_WRAPPER_STRIPS = 4
 
 
 def hooks_file(repo):
@@ -238,69 +242,111 @@ def _payload_subagent_id(payload):
     return None
 
 
-def _read_transcript_steps(transcript_path):
+def _transcript_candidates(transcript_path):
     if not transcript_path or not isinstance(transcript_path, (str, os.PathLike)):
         return []
     path = Path(transcript_path)
-    candidates = [path]
     # Compact transcript.jsonl truncates long USER_INPUT prompts; prefer sibling transcript_full.jsonl when present.
+    # Symmetrically, fall back to compact transcript.jsonl if transcript_full.jsonl has an oversized (>128 KiB) head line.
     if path.name == "transcript.jsonl":
         full = path.with_name("transcript_full.jsonl")
         if full.is_file():
-            candidates = [full, path]
-    for candidate in candidates:
-        steps = []
-        try:
-            if not candidate.is_file():
-                continue
-            with candidate.open("rb") as src:
-                for _ in range(SUBAGENT_HEAD_LINES):
-                    raw = src.readline(SUBAGENT_MAX_LINE_BYTES + 1)
-                    if not raw:
-                        break
-                    if len(raw) > SUBAGENT_MAX_LINE_BYTES:
-                        continue
-                    try:
-                        obj = json.loads(raw.decode("utf-8", errors="replace"))
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict):
-                        steps.append(obj)
-        except OSError:
+            return [full, path]
+    elif path.name == "transcript_full.jsonl":
+        compact = path.with_name("transcript.jsonl")
+        if compact.is_file():
+            return [path, compact]
+    return [path]
+
+
+def _read_file_steps(candidate):
+    steps = []
+    had_oversized = False
+    try:
+        if not candidate.is_file():
+            return [], False
+        with candidate.open("rb") as src:
+            for _ in range(SUBAGENT_HEAD_LINES):
+                raw = src.readline(SUBAGENT_MAX_LINE_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > SUBAGENT_MAX_LINE_BYTES:
+                    had_oversized = True
+                    steps.append({"_oversized": True})
+                    chunk = raw
+                    while chunk and not chunk.endswith(b"\n"):
+                        chunk = src.readline(SUBAGENT_MAX_LINE_BYTES + 1)
+                    continue
+                try:
+                    obj = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    steps.append(obj)
+    except OSError:
+        return [], False
+    return steps, had_oversized
+
+
+def _read_transcript_steps(transcript_path):
+    fallback = ([], False)
+    for candidate in _transcript_candidates(transcript_path):
+        steps, had_oversized = _read_file_steps(candidate)
+        if not steps:
             continue
-        if steps:
-            return steps
-    return []
+        if not had_oversized:
+            return steps, False
+        # If a non-SDK step appears before any oversized line, this file already decides cleanly.
+        for step in steps:
+            if step.get("_oversized"):
+                break
+            if step.get("source") != "SYSTEM_SDK" and step.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE", "PLANNER_RESPONSE"):
+                return steps, True
+        if not fallback[0]:
+            fallback = (steps, True)
+    return fallback
 
 
-def _unwrap_leading_tag(text, tag):
-    """Unwrap a leading `<tag>...</tag>` envelope (case-insensitive) without scanning user prose."""
+def _unwrap_leading_tag(text, tag, *, last_close=False):
+    """Unwrap a leading `<tag>...</tag>` envelope (case-insensitive) without Unicode offset drift."""
     stripped = text.lstrip()
-    open_tag = f"<{tag}>"
-    if not stripped.casefold().startswith(open_tag):
+    open_match = re.match(rf"<{re.escape(tag)}>", stripped, re.IGNORECASE | re.ASCII)
+    if not open_match:
         return text
-    body_start = len(open_tag)
-    close_tag = f"</{tag}>"
-    end = stripped.casefold().find(close_tag, body_start)
-    return stripped[body_start:end] if end != -1 else stripped[body_start:]
+    body_start = open_match.end()
+    close_pat = re.compile(rf"</{re.escape(tag)}>", re.IGNORECASE | re.ASCII)
+    if last_close:
+        close_match = None
+        for close_match in close_pat.finditer(stripped, body_start):
+            pass
+    else:
+        close_match = close_pat.search(stripped, body_start)
+    return stripped[body_start:close_match.start()] if close_match else stripped[body_start:]
 
 
-def _strip_leading_tag(text, tag):
-    """Remove a leading `<tag>...</tag>` wrapper block (e.g. `<t3_code_instructions>`) if present."""
+def _strip_leading_wrapper(text):
+    """Remove one leading `<tag>...</tag>` harness wrapper block (other than user_request/subagent_reminder)."""
     stripped = text.lstrip()
-    open_tag = f"<{tag}>"
-    if not stripped.casefold().startswith(open_tag):
-        return text
-    close_tag = f"</{tag}>"
-    end = stripped.casefold().find(close_tag, len(open_tag))
-    return stripped[end + len(close_tag):] if end != -1 else text
+    open_match = _LEADING_WRAPPER_RE.match(stripped)
+    if not open_match:
+        return text, False
+    tag = open_match.group(1)
+    if tag.casefold() in _PRESERVED_LEADING_TAGS:
+        return text, False
+    close_match = re.compile(rf"</{re.escape(tag)}>", re.IGNORECASE | re.ASCII).search(stripped, open_match.end())
+    if not close_match:
+        return text, False
+    return stripped[close_match.end():], True
 
 
 def _extract_user_body(content):
-    """Strip outer harness envelopes (`<USER_REQUEST>`, `<t3_code_instructions>`, inner `<user_request>`)."""
-    body = _unwrap_leading_tag(content, "user_request")
-    body = _strip_leading_tag(body, "t3_code_instructions")
-    body = _unwrap_leading_tag(body, "user_request")
+    """Strip outer harness envelopes (`<USER_REQUEST>`, leading wrapper blocks, inner `<user_request>`)."""
+    body = _unwrap_leading_tag(content, "user_request", last_close=True)
+    for _ in range(_MAX_WRAPPER_STRIPS):
+        body, stripped = _strip_leading_wrapper(body)
+        if not stripped:
+            break
+    body = _unwrap_leading_tag(body, "user_request", last_close=True)
     return body
 
 
@@ -309,26 +355,35 @@ def detect_subagent(payload):
 
     Returns True (subagent), False (confirmed main thread), or None (transcript not ready yet).
     """
-    steps = _read_transcript_steps(payload.get("transcript_path"))
+    transcript_path = payload.get("transcript_path") or payload.get("transcriptPath")
+    steps, _ = _read_transcript_steps(transcript_path)
     if not steps:
         return None
+    saw_oversized = False
     for step in steps:
+        if step.get("_oversized"):
+            saw_oversized = True
+            continue
         if step.get("source") == "SYSTEM_SDK":
             continue  # never inspect relay's own hook injections (e.g. SESSION_GUARD)
         step_type = step.get("type")
         if step_type == "USER_INPUT":
             body = _extract_user_body(str(step.get("content") or ""))
-            body_folded = body.casefold()
-            header_lines = [line.strip().casefold() for line in body.lstrip()[:SUBAGENT_HEADER_SCAN_CHARS].splitlines()]
+            header = body.lstrip()[:SUBAGENT_HEADER_SCAN_CHARS]
+            header_lines = [line.strip().casefold() for line in header.splitlines()]
             if any(line in SUBAGENT_HEADER_LINES for line in header_lines):
                 return True
-            if any(marker in body_folded for marker in SUBAGENT_TAG_MARKERS):
+            header_folded = header.casefold()
+            if any(header_folded.startswith(marker) for marker in SUBAGENT_TAG_MARKERS):
                 return True
             return False
         if step_type in ("SYSTEM_MESSAGE", "PLANNER_RESPONSE"):
+            if saw_oversized:
+                # An earlier oversized line (likely a >128 KiB USER_INPUT) was skipped; fail safe to main thread.
+                return False
             # Native Antigravity subagents begin with non-SDK SYSTEM_MESSAGE and have no USER_INPUT.
             return True
-    return None
+    return False if saw_oversized else None
 
 
 def parse_payload(payload, *, inspect_transcript=True):
