@@ -1,5 +1,6 @@
 """Antigravity: .agents/hooks.json, .agent/skills/research-relay, transcript PLANNER_RESPONSE tokens."""
 
+import json
 import os
 from pathlib import Path
 import shlex
@@ -18,16 +19,12 @@ HOOK_EVENTS = ("SessionStart", "PreInvocation")
 REPORTS_WINDOW = False  # transcripts log token counts but not the context window; the policy supplies it
 DEFAULT_WARN_FRACTION = 0.5  # no PreCompact hook: fire closeout earlier (500K on a 1M window) before auto-compaction
 USAGE_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
-SESSION_GUARD = "Main thread only (if you are a delegated subagent, ignore this and follow your caller's brief)."
-SUBAGENT_HEAD_BYTES = 16 * 1024
-SUBAGENT_MARKERS = (
-    "<subagent_reminder>",
-    "You are running as a subagent",
-    "delegated subagent",
-    "Subagent notice:",
-    "Delegated task",
-)
-_SUBAGENT_MARKERS_FOLDED = tuple(marker.casefold() for marker in SUBAGENT_MARKERS)
+SESSION_GUARD = "Main thread only (if you are a delegated worker, ignore this and follow your caller's brief)."
+SUBAGENT_HEAD_LINES = 12
+SUBAGENT_MAX_LINE_BYTES = 128 * 1024
+SUBAGENT_HEADER_SCAN_CHARS = 512
+SUBAGENT_HEADER_MARKERS = ("[relay:subagent]",)
+SUBAGENT_TAG_MARKERS = ("<subagent_reminder>",)
 
 
 def hooks_file(repo):
@@ -241,9 +238,9 @@ def _payload_subagent_id(payload):
     return None
 
 
-def _read_transcript_head(transcript_path):
+def _read_transcript_steps(transcript_path):
     if not transcript_path or not isinstance(transcript_path, (str, os.PathLike)):
-        return None
+        return []
     path = Path(transcript_path)
     candidates = [path]
     # Compact transcript.jsonl truncates long USER_INPUT prompts; prefer sibling transcript_full.jsonl when present.
@@ -252,32 +249,66 @@ def _read_transcript_head(transcript_path):
         if full.is_file():
             candidates = [full, path]
     for candidate in candidates:
+        steps = []
         try:
             if not candidate.is_file():
                 continue
             with candidate.open("rb") as src:
-                raw = src.read(SUBAGENT_HEAD_BYTES)
+                for _ in range(SUBAGENT_HEAD_LINES):
+                    raw = src.readline(SUBAGENT_MAX_LINE_BYTES + 1)
+                    if not raw:
+                        break
+                    if len(raw) > SUBAGENT_MAX_LINE_BYTES:
+                        continue
+                    try:
+                        obj = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        steps.append(obj)
         except OSError:
             continue
-        if raw:
-            return raw.decode("utf-8", errors="replace")
-    return None
+        if steps:
+            return steps
+    return []
+
+
+def _extract_user_body(content):
+    """Strip outer harness wrapper tags (e.g. <t3_code_instructions>) when <user_request> is present."""
+    lower = content.casefold()
+    start = lower.find("<user_request>")
+    if start == -1:
+        return content
+    body_start = start + len("<user_request>")
+    end = lower.find("</user_request>", body_start)
+    return content[body_start:end] if end != -1 else content[body_start:]
 
 
 def detect_subagent(payload):
-    """Inspect the first 16 KiB of the transcript for subagent markers.
+    """Classify Antigravity transcripts structurally without matching hook injections or user prose.
 
     Returns True (subagent), False (confirmed main thread), or None (transcript not ready yet).
     """
-    head = _read_transcript_head(payload.get("transcript_path"))
-    if not head:
+    steps = _read_transcript_steps(payload.get("transcript_path"))
+    if not steps:
         return None
-    folded = head.casefold()
-    if any(marker in folded for marker in _SUBAGENT_MARKERS_FOLDED):
-        return True
-    if payload.get("event") == "SessionStart" and "USER_INPUT" not in head:
-        return None
-    return False
+    for step in steps:
+        if step.get("source") == "SYSTEM_SDK":
+            continue  # never inspect relay's own hook injections (e.g. SESSION_GUARD)
+        step_type = step.get("type")
+        if step_type == "USER_INPUT":
+            body = _extract_user_body(str(step.get("content") or ""))
+            body_folded = body.casefold()
+            header_folded = body.lstrip()[:SUBAGENT_HEADER_SCAN_CHARS].casefold()
+            if any(marker in header_folded for marker in SUBAGENT_HEADER_MARKERS):
+                return True
+            if any(marker in body_folded for marker in SUBAGENT_TAG_MARKERS):
+                return True
+            return False
+        if step_type in ("SYSTEM_MESSAGE", "PLANNER_RESPONSE"):
+            # Native Antigravity subagents begin with non-SDK SYSTEM_MESSAGE and have no USER_INPUT.
+            return True
+    return None
 
 
 def parse_payload(payload, *, inspect_transcript=True):

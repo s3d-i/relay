@@ -424,27 +424,41 @@ class HookTests(HookCase):
     def test_antigravity_subagent_detection_by_transcript_and_caching(self):
         from unittest.mock import patch
 
-        markers = (
-            "<subagent_reminder>do work</subagent_reminder>",
-            "You are running as a subagent for this task.",
-            "Act as a delegated subagent to verify tests.",
-            "> **Subagent notice:** follow the brief.",
-            "Delegated task: run checks.",
-        )
-        for idx, marker in enumerate(markers):
-            with self.subTest(marker=marker):
+        cases = [
+            # Native Antigravity subagent: SYSTEM_SDK hooks + non-SDK SYSTEM_MESSAGE, no USER_INPUT.
+            [
+                {"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": antigravity.SESSION_GUARD},
+                {"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "Parent task prompt."},
+                {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
+                 "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
+            ],
+            # External orchestrator (e.g. T3 delegate_task): wrapper + [relay:subagent] in <user_request>.
+            [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                 "content": "<USER_REQUEST><t3_code_instructions>rules</t3_code_instructions>"
+                            "<user_request>[relay:subagent]\nRun verification.</user_request></USER_REQUEST>"},
+                {"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": antigravity.SESSION_GUARD},
+                {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
+                 "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
+            ],
+            # Explicit <subagent_reminder> protocol tag in USER_INPUT.
+            [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                 "content": "<subagent_reminder>do work</subagent_reminder>"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
+                 "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
+            ],
+        ]
+        for idx, steps in enumerate(cases):
+            with self.subTest(case=idx):
                 cid = f"sub-tx-{idx}"
                 tx = self.repo.parent / f"{cid}.jsonl"
                 # SessionStart before transcript exists gets the 1-line guard and does not cache False.
                 start = self.agy_text("SessionStart", conversationId=cid, transcriptPath=str(tx))
                 self.assertTrue(start.startswith(antigravity.SESSION_GUARD))
                 self.assertNotIn("is_subagent", policy.session(self.runtime, cid))
-                # Transcript is written with subagent marker before PreInvocation #0 (even past FINAL tokens).
-                tx.write_text("".join(json.dumps(line) + "\n" for line in [
-                    {"step_index": 0, "type": "USER_INPUT", "content": marker},
-                    {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
-                     "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
-                ]))
+                # Transcript is written before PreInvocation #0 (even past FINAL tokens).
+                tx.write_text("".join(json.dumps(line) + "\n" for line in steps))
                 # PreInvocation #0 detects subagent, caches is_subagent=True, injects 0 tokens.
                 self.assertEqual(self.agy_hook("PreInvocation", conversationId=cid, transcriptPath=str(tx)), {})
                 self.assertTrue(policy.session(self.runtime, cid)["is_subagent"])
@@ -452,28 +466,36 @@ class HookTests(HookCase):
                 with patch.object(antigravity, "detect_subagent", side_effect=AssertionError("should be cached")):
                     self.assertEqual(self.agy_hook("PreInvocation", conversationId=cid, transcriptPath=str(tx)), {})
 
-    def test_antigravity_main_thread_caches_false_and_reads_full_sibling(self):
+    def test_antigravity_main_thread_not_silenced_by_session_guard_or_prose(self):
         from unittest.mock import patch
 
-        # Main thread transcript caches is_subagent=False once checked, never re-reading head.
-        tx_main = self.repo.parent / "main_tx.jsonl"
+        # Main thread whose SessionStart injected SESSION_GUARD AND whose prompt mentions prose terms
+        # ("Delegated task", "delegated subagent", "Subagent notice:") must NOT be misclassified.
+        cid = "main-guard-safe"
+        tx_main = self.repo.parent / f"{cid}.jsonl"
+        start = self.agy_text("SessionStart", conversationId=cid, transcriptPath=str(tx_main))
+        self.assertTrue(start.startswith(antigravity.SESSION_GUARD))
         tx_main.write_text("".join(json.dumps(line) + "\n" for line in [
-            {"step_index": 0, "type": "USER_INPUT", "content": "Help me inspect the build."},
-            {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 1000,
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "content": "<USER_REQUEST><t3_code_instructions>As a subagent...</t3_code_instructions>"
+                        "<user_request>Check the Delegated task and Subagent notice: for our delegated subagent.</user_request></USER_REQUEST>"},
+            {"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": start},
+            {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": FINAL,
              "cache_read_tokens": 0, "output_tokens": 10, "created_at": "2026-09-30T00:00:01Z"},
         ]))
-        self.agy_text("SessionStart", conversationId="main-1", transcriptPath=str(tx_main))
-        self.assertFalse(policy.session(self.runtime, "main-1")["is_subagent"])
+        first = self.agy_text("PreInvocation", conversationId=cid, transcriptPath=str(tx_main))
+        self.assertFalse(policy.session(self.runtime, cid)["is_subagent"])
+        self.assertTrue(first.startswith("research-relay human feedback"))
+        self.assertIn("past the final reminder threshold", first)
         with patch.object(antigravity, "detect_subagent", side_effect=AssertionError("should be cached")):
-            first = self.agy_text("PreInvocation", conversationId="main-1", transcriptPath=str(tx_main))
-            self.assertTrue(first.startswith("research-relay human feedback"))
+            self.assertEqual(self.agy_hook("PreInvocation", conversationId=cid, transcriptPath=str(tx_main)), {})
 
-        # Compact transcript.jsonl falls back to sibling transcript_full.jsonl for marker detection.
+        # Compact transcript.jsonl falls back to sibling transcript_full.jsonl for protocol marker detection.
         sub_dir = self.repo.parent / "sub-sibling"
         sub_dir.mkdir()
-        (sub_dir / "transcript.jsonl").write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "truncated"}) + "\n")
+        (sub_dir / "transcript.jsonl").write_text(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "truncated"}) + "\n")
         (sub_dir / "transcript_full.jsonl").write_text(
-            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Subagent notice: worker"}) + "\n"
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "[relay:subagent]\nworker"}) + "\n"
         )
         parsed = antigravity.parse_payload({
             "hookEventName": "PreInvocation",

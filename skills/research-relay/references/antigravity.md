@@ -65,10 +65,12 @@ and live headless sessions (`agy -p`) whose hooks logged their payloads and tran
 - Antigravity hook payloads carry no guaranteed `agent_id` field, and subagents run as separate
   conversations with their own `conversationId` and `transcriptPath`. relay detects subagents via
   payload keys (`parentConversationId`, `agentId`, `isSubagent`, `role == "subagent"`),
-  `RELAY_ROLE=subagent`, and first-16-KiB transcript marker inspection (cached as `is_subagent` in
-  session state once observed) so `PreInvocation` injects 0 tokens into subagents. Because
-  `SessionStart` can fire before step 1 is written to the transcript, relay prefixes `SessionStart`
-  with a one-line main-thread guard.
+  `RELAY_ROLE=subagent`, and structured initial-step transcript inspection (skipping `SYSTEM_SDK`
+  hook steps: native subagents start with a non-SDK `SYSTEM_MESSAGE` and no `USER_INPUT`, while
+  external-orchestrator worker briefs lead with `[relay:subagent]` or `<subagent_reminder>` inside
+  `<user_request>`; cached as `is_subagent` in session state) so `PreInvocation` injects 0 tokens
+  into subagents without false-positiving on main-thread prose. Because `SessionStart` can fire
+  before step 0 is written, relay prefixes `SessionStart` with a one-line main-thread guard.
 - `.agents/hooks.json` and real skill directories under `.agent/skills/` are loaded even when
   listed in `.gitignore`.
 
