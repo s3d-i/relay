@@ -234,7 +234,7 @@ class PolicyTests(RepoCase):
             policy.save_session(self.runtime, f"worker-{idx}", {"is_subagent": True}, "antigravity")
         legacy_file = self.runtime / "sessions" / "legacy-s1.json"
         legacy_file.write_text(json.dumps({"baseline": 999}))
-        corrupt_file = self.runtime / "sessions" / "claude" / "corrupt123.json"
+        corrupt_file = self.runtime / "sessions" / "claude" / ("0" * 24 + ".json")
         corrupt_file.write_text("{not valid json")
 
         # Default status caps at 20 main sessions, skips workers, skips corrupt file with warning.
@@ -271,7 +271,7 @@ class PolicyTests(RepoCase):
         locked_old = policy.session_path(self.runtime, "locked-old", "codex")
         legacy_old = self.runtime / "sessions" / "legacy-old.json"
         legacy_old.write_text(json.dumps({"baseline": 4}))
-        corrupt_old = self.runtime / "sessions" / "claude" / "malformed.json"
+        corrupt_old = self.runtime / "sessions" / "claude" / ("f" * 24 + ".json")
         corrupt_old.write_text("{corrupt")
 
         now_ts = time.time()
@@ -316,6 +316,55 @@ class PolicyTests(RepoCase):
         self.assertTrue(corrupt_old.exists())
         self.assertTrue(lock_file.exists())
         self.assertTrue(old_main.with_suffix(".lock").exists())
+
+    def test_gc_ignores_symlinks_unknown_namespaces_and_non_digest_files(self):
+        outside = self.repo.parent / "outside-dir"
+        outside.mkdir()
+        precious = outside / ("a" * 24 + ".json")
+        precious.write_text(json.dumps({"baseline": 1}))
+        old_ts = time.time() - 60 * 86400
+        os.utime(precious, (old_ts, old_ts))
+
+        sessions_dir = self.runtime / "sessions"
+        (sessions_dir / "claude").mkdir(parents=True, exist_ok=True)
+        (sessions_dir / "archive").symlink_to(outside, target_is_directory=True)
+        (sessions_dir / "claude" / ("b" * 24 + ".json")).symlink_to(precious)
+        non_digest = sessions_dir / "claude" / "notes.json"
+        non_digest.write_text(json.dumps({"baseline": 2}))
+        os.utime(non_digest, (old_ts, old_ts))
+
+        code, applied = self.cli("sessions", "gc", "--repo", self.repo, "--apply")
+        self.assertEqual((code, applied["eligible"], applied["removed"]), (0, 0, 0))
+        self.assertTrue(precious.exists())
+        self.assertTrue(non_digest.exists())
+
+    def test_premode_migration_preserves_autoresearch_and_rejects_future_versions(self):
+        self.runtime.mkdir(parents=True, exist_ok=True)
+        (self.runtime / "policy.json").write_text(json.dumps({"active": True, "agent": None}))
+        code, out = self.cli("off", "--repo", self.repo, "--agent", "claude")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["defaults"]["mode"], "autoresearch")
+        # Codex PreCompact MUST remain blocked after disabling only Claude.
+        self.assertFalse(hooks.handle(
+            {"hook_event_name": "PreCompact", "session_id": "cx-1", "cwd": str(self.repo)}, codex
+        )["continue"])
+        # Future unsupported policy version is rejected instead of overwritten.
+        (self.runtime / "policy.json").write_text(json.dumps({"version": 99, "active": True}))
+        code, _ = self.cli("off", "--repo", self.repo, "--agent", "claude")
+        self.assertEqual(code, 2)
+
+    def test_ceiling_validation_protects_other_harnesses_and_compact_limit(self):
+        from research_relay import context
+
+        self.assertEqual(self.cli("on", "--repo", self.repo, "--mode", "autoresearch",
+                                  "--agent", "claude", "--window", 200000)[0], 0)
+        # Raising shared reserve above Claude's 200K window must be rejected before writing.
+        code, _ = self.cli("on", "--repo", self.repo, "--reserve", 250000)
+        self.assertEqual(code, 2)
+        self.assertIsNotNone(context.thresholds(policy.effective(policy.load(self.runtime), "claude")))
+        # Codex compact_limit below default 100K reserve must also be rejected.
+        code, _ = self.cli("on", "--repo", self.repo, "--agent", "codex", "--compact-limit", 90000)
+        self.assertEqual(code, 2)
 
 
 if __name__ == "__main__":

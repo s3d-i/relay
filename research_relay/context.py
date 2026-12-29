@@ -1,17 +1,29 @@
 """Context thresholds and one session's reminder state. Pure functions: no files, no hook shapes."""
 
 from datetime import datetime, timezone
+import re
 
 WARN_FRACTION = 0.75
 RESERVE = 100_000
 CHECKPOINT_FRACTION = 0.2
 STATE_KEYS = ("baseline", "final_sent", "last_usage", "last_observed_at", "last_final", "fresh_after")
+_ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|z|[+-]\d{2}:\d{2})?$")
 
 
 def _parse_ts(value):
     if not isinstance(value, str) or not value:
         return None
-    text = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+    m = _ISO_FRAC_RE.match(value.strip())
+    if m:
+        base, frac, tz = m.groups()
+        if frac is not None:
+            frac = (frac[:6]).ljust(6, "0")
+            base = f"{base}.{frac}"
+        if tz in ("Z", "z"):
+            tz = "+00:00"
+        text = f"{base}{tz or ''}"
+    else:
+        text = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
     try:
         dt = datetime.fromisoformat(text)
     except ValueError:
@@ -23,21 +35,27 @@ def _compare_ts(a, b):
     da, db = _parse_ts(a), _parse_ts(b)
     if da is not None and db is not None:
         return -1 if da < db else (1 if da > db else 0)
-    sa, sb = str(a), str(b)
-    return -1 if sa < sb else (1 if sa > sb else 0)
+    return None
 
 
 def is_stale(state, used, observed_at):
-    """True when `observed_at` is at/before `fresh_after`, older than `last_observed_at`, or a duplicate read."""
-    if observed_at is None:
-        return False
+    """True when `observed_at` is behind `fresh_after`, older than `last_observed_at`, or a duplicate read."""
     fresh_after = state.get("fresh_after")
-    if fresh_after is not None and _compare_ts(observed_at, fresh_after) <= 0:
-        return True
+    obs_dt = _parse_ts(observed_at)
+    if fresh_after is not None:
+        if obs_dt is None:
+            return True  # suppress undated or malformed observations behind a compaction boundary
+        cmp_fresh = _compare_ts(observed_at, fresh_after)
+        if cmp_fresh is None or cmp_fresh <= 0:
+            return True
+    if obs_dt is None:
+        return False
     last_obs = state.get("last_observed_at")
     if last_obs is None:
         return False
     cmp = _compare_ts(observed_at, last_obs)
+    if cmp is None:
+        return False
     if cmp < 0:
         return True
     if cmp == 0:
@@ -72,10 +90,10 @@ def replaced(state, now=None):
     prev_fresh = state.get("fresh_after")
     for key in STATE_KEYS:
         state.pop(key, None)
-    if now is not None:
+    if now is not None and _parse_ts(now) is not None:
         bound = now
         for earlier in (prev_obs, prev_fresh):
-            if earlier is not None and _compare_ts(earlier, bound) > 0:
+            if earlier is not None and (_compare_ts(earlier, bound) or 0) > 0:
                 bound = earlier
         state["fresh_after"] = bound
 
@@ -108,6 +126,6 @@ def observe(state, used, limits, observed_at=None):
     state["baseline"] = baseline
     state["final_sent"] = sent
     state["last_final"] = limits["final"]
-    if observed_at is not None:
+    if observed_at is not None and _parse_ts(observed_at) is not None:
         state["last_observed_at"] = observed_at
     return result

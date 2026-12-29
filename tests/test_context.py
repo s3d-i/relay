@@ -111,6 +111,21 @@ class ObserveTests(unittest.TestCase):
         tight = limits(1_000_000, warn_fraction=0.5)  # final = 500_000
         self.assertEqual(context.observe(state, 770_000, tight), ("final", 770_000))
 
+    def test_fractional_precision_malformed_and_undated_after_fresh_after(self):
+        state = {}
+        lim = limits()
+        # 19:00:00.1+09:00 == 10:00:00.100Z, which is OLDER than 10:00:00.200Z.
+        context.observe(state, 100_000, lim, "2026-12-29T10:00:00.200Z")
+        self.assertIsNone(context.observe(state, 800_000, lim, "2026-12-29T19:00:00.1+09:00"))
+        # Malformed timestamp must not be stored or poison subsequent valid observations.
+        context.observe(state, 150_000, lim, "unknown")
+        self.assertEqual(state["last_observed_at"], "2026-12-29T10:00:00.200Z")
+        self.assertEqual(context.observe(state, 800_000, lim, "2026-12-29T10:00:01Z"), ("final", 800_000))
+        # Undated observations are suppressed behind a fresh_after compaction boundary.
+        context.replaced(state, "2026-12-29T10:00:02Z")
+        self.assertIsNone(context.observe(state, 800_000, lim, None))
+        self.assertNotIn("final_sent", state)
+
 
 if __name__ == "__main__":
     unittest.main()

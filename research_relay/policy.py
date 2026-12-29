@@ -210,7 +210,13 @@ def _default_block():
 
 
 def _to_v3(existing):
+    if existing is not None:
+        ver = existing.get("version")
+        if ver is not None and ver not in (1, 2, 3):
+            raise RelayError(f"Unsupported policy version in policy.json: {ver!r}")
     if existing and existing.get("version") == 3:
+        if not isinstance(existing.get("defaults", {}), dict) or not isinstance(existing.get("agents", {}), dict):
+            raise RelayError("Invalid v3 policy.json structure.")
         defaults = _default_block()
         defaults.update(existing.get("defaults") or {})
         agents_map = {k: dict(v) for k, v in (existing.get("agents") or {}).items() if isinstance(v, dict)}
@@ -224,9 +230,9 @@ def _to_v3(existing):
     defaults = _default_block()
     agents_map = {}
     if existing:
+        old_mode = _check_mode(existing.get("mode", "autoresearch"))
         old_agent = existing.get("agent")
         if old_agent in backends.NAMES:
-            old_mode = _check_mode(existing.get("mode", "autoresearch"))
             entry = {"active": bool(existing.get("active", True)), "mode": old_mode}
             for key in ("context_window", "compact_limit", "compact_limit_scope",
                         "warn_fraction", "reserve", "checkpoint_fraction", "since", "until"):
@@ -234,8 +240,7 @@ def _to_v3(existing):
                     entry[key] = existing[key]
             agents_map[old_agent] = entry
         else:
-            if existing.get("mode") in MODES:
-                defaults["mode"] = existing["mode"]
+            defaults["mode"] = old_mode
             for key in ("context_window", "compact_limit", "compact_limit_scope",
                         "warn_fraction", "reserve", "checkpoint_fraction", "since"):
                 if existing.get(key) is not None:
@@ -246,6 +251,19 @@ def _to_v3(existing):
         "defaults": defaults,
         "agents": agents_map,
     }
+
+
+def _validate_effective_ceilings(value, agent_names):
+    for name in agent_names:
+        eff = effective(value, name)
+        if not eff or not eff.get("active"):
+            continue
+        win = eff.get("context_window")
+        lim = eff.get("compact_limit")
+        if win is not None and context.thresholds(eff) is None:
+            raise RelayError(f"Nothing is left below the window for {name} after --reserve; lower --reserve.")
+        if lim is not None and context.thresholds(eff, window=win or lim) is None:
+            raise RelayError(f"Nothing is left below --compact-limit for {name} after --reserve; lower --reserve.")
 
 
 def _validate_options(mode_name, backend, window, warn_fraction, reserve, compact_limit,
@@ -297,9 +315,8 @@ def enable(runtime, mode="rhizome", agent=None, window=None, warn_fraction=None,
                 defaults["compact_limit"] = compact_limit
             if compact_limit_scope is not None or compact_limit is not None:
                 defaults["compact_limit_scope"] = compact_limit_scope or "total"
-            if window and context.thresholds(defaults) is None:
-                raise RelayError("Nothing is left below the window after --reserve; lower --reserve.")
             value["defaults"] = defaults
+            _validate_effective_ceilings(value, backends.NAMES)
         else:
             entry = {"active": True, "mode": mode, "since": ts}
             if window is not None:
@@ -315,9 +332,7 @@ def enable(runtime, mode="rhizome", agent=None, window=None, warn_fraction=None,
             if checkpoint_fraction is not None:
                 entry["checkpoint_fraction"] = step
             value["agents"][agent] = entry
-            eff = effective(value, agent)
-            if eff.get("context_window") and context.thresholds(eff) is None:
-                raise RelayError("Nothing is left below the window after --reserve; lower --reserve.")
+            _validate_effective_ceilings(value, (agent,))
         write_json(runtime / "policy.json", value)
         return value
 
@@ -384,17 +399,28 @@ def save_session(runtime, session_id, state, agent):
     write_json(path, payload)
 
 
+_DIGEST_FILENAME_RE = re.compile(r"^[0-9a-f]{24}\.json$")
+
+
 def _iter_session_files(runtime):
-    """Yield (agent_or_None, Path) for namespaced and legacy session JSON files."""
+    """Yield (agent_or_None, Path) for real, non-symlinked namespaced and legacy session JSON files."""
     folder = Path(runtime) / "sessions"
-    if not folder.is_dir():
+    if folder.is_symlink() or not folder.is_dir():
         return
-    for sub in sorted(folder.iterdir()):
-        if sub.is_dir():
-            for path in sorted(sub.glob("*.json")):
-                yield sub.name, path
-    for path in sorted(folder.glob("*.json")):
-        yield None, path
+    for name in sorted(backends.NAMES):
+        sub = folder / name
+        if sub.is_symlink() or not sub.is_dir():
+            continue
+        for path in sorted(sub.iterdir()):
+            if path.is_symlink() or not path.is_file():
+                continue
+            if _DIGEST_FILENAME_RE.match(path.name):
+                yield name, path
+    for path in sorted(folder.iterdir()):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.suffix == ".json":
+            yield None, path
 
 
 def sessions_view(runtime, agent=None, limit=20, all_sessions=False):
@@ -475,7 +501,9 @@ def gc_sessions(runtime, *, apply=False, days=30, worker_days=7):
                     skipped_locked.append(str(path))
                     continue
             try:
-                st = path.stat()
+                if path.is_symlink():
+                    continue
+                st = path.lstat()
             except FileNotFoundError:
                 continue
             try:

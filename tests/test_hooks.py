@@ -739,6 +739,25 @@ class HookTests(HookCase):
         self.assertEqual(codex.read_usage(tx_rec),
                          {"used": FINAL, "window": WINDOW, "observed_at": "2026-12-29T10:00:01Z"})
 
+        # Nested info.token_usage_record preserves enclosing model_context_window.
+        tx_nested = self.repo.parent / "cx-nested-usage.jsonl"
+        tx_nested.write_text(json.dumps({
+            "type": "event_msg", "timestamp": "2026-12-29T10:00:02Z",
+            "payload": {"type": "token_count", "info": {
+                "token_usage_record": {"model_context_window": WINDOW, "last_token_usage": {"total_tokens": FINAL}}
+            }},
+        }) + "\n")
+        self.assertEqual(codex.read_usage(tx_nested),
+                         {"used": FINAL, "window": WINDOW, "observed_at": "2026-12-29T10:00:02Z"})
+
+        # Oversized (>128 KiB) session_meta with thread_source="subagent" still classifies as subagent.
+        tx_big = self.repo.parent / "cx-big-meta.jsonl"
+        big_meta = {"type": "session_meta", "payload": {
+            "id": "w-big", "thread_source": "subagent", "base_instructions": "x" * (160 * 1024),
+        }}
+        tx_big.write_text(json.dumps(big_meta) + "\n")
+        self.assertIs(codex.detect_subagent({"transcript_path": str(tx_big)}), True)
+
 
 if __name__ == "__main__":
     unittest.main()

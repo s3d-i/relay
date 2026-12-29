@@ -119,13 +119,15 @@ def detect_subagent(payload):
             return None
         with candidate.open("rb") as src:
             for _ in range(SUBAGENT_HEAD_LINES):
-                raw = src.readline(SUBAGENT_MAX_LINE_BYTES + 1)
+                # session_meta lines can carry large base instructions (>128 KiB); allow up to 2 MiB bounded.
+                limit = max(SUBAGENT_MAX_LINE_BYTES, 2 * 1024 * 1024)
+                raw = src.readline(limit + 1)
                 if not raw:
                     break
-                if len(raw) > SUBAGENT_MAX_LINE_BYTES:
+                if len(raw) > limit:
                     chunk = raw
                     while chunk and not chunk.endswith(b"\n"):
-                        chunk = src.readline(SUBAGENT_MAX_LINE_BYTES + 1)
+                        chunk = src.readline(limit + 1)
                     continue
                 try:
                     item = json.loads(raw.decode("utf-8", errors="replace"))
@@ -195,15 +197,18 @@ def _usage(item):
         return None
     if not isinstance(info, dict):
         return None
-    record = info.get("last_token_usage") or info.get("token_usage_record")
-    if isinstance(record, dict) and isinstance(record.get("last_token_usage"), dict):
-        record = record["last_token_usage"]
+    inner = info.get("token_usage_record") if isinstance(info.get("token_usage_record"), dict) else None
+    record = info.get("last_token_usage")
+    if not isinstance(record, dict) and inner is not None:
+        record = inner.get("last_token_usage") if isinstance(inner.get("last_token_usage"), dict) else inner
     total = record.get("total_tokens") if isinstance(record, dict) else info.get("total_tokens")
     if total is None:
         return None
     window = info.get("model_context_window")
+    if window is None and inner is not None:
+        window = inner.get("model_context_window")
     if window is None and isinstance(record, dict):
         window = record.get("model_context_window")
     # last_token_usage already includes cached input and reasoning; never sum cumulative totals.
     return {"used": int(total), "window": window,
-            "observed_at": item.get("timestamp") or info.get("timestamp")}
+            "observed_at": item.get("timestamp") or info.get("timestamp") or (inner.get("timestamp") if inner else None)}

@@ -336,6 +336,7 @@ def commit(repo, paths, message):
             raise RelayError("Notes checkout changed branch; refusing to commit.")
         protect_private_inputs(path)
         chosen_paths = []
+        paths_to_stage = []
         for name in paths:
             rel = Path(name)
             rel_posix = rel.as_posix()
@@ -346,19 +347,29 @@ def commit(repo, paths, message):
             target = path / rel
             if target.is_dir():
                 raise RelayError(f"Notes paths must name files, not directories: {rel_posix}")
+            needs_stage = True
             if not target.exists() and not target.is_symlink():
                 tracked = [p for p in git(path, "ls-files", "-z", "--", rel_posix).split("\0") if p]
-                if not tracked:
+                head_tracked = []
+                if not tracked and _exists(path, "HEAD"):
+                    head_tracked = [p for p in git(path, "ls-tree", "-r", "--name-only", "-z", "HEAD", "--",
+                                                   rel_posix).split("\0") if p]
+                matches = tracked or head_tracked
+                if not matches:
                     raise RelayError(f"Notes path does not exist: {rel_posix}")
-                if tracked != [rel_posix]:
+                if matches != [rel_posix]:
                     raise RelayError(f"Notes paths must name files, not directories: {rel_posix}")
+                needs_stage = bool(tracked)  # already staged as deleted if absent from index and present in HEAD
             chosen_paths.append(rel_posix)
+            if needs_stage:
+                paths_to_stage.append(rel_posix)
         chosen_set = set(chosen_paths)
-        staged = set(git(path, "diff", "--cached", "--name-only", "-z").split("\0")) - {""}
+        staged = set(git(path, "diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")) - {""}
         if staged - chosen_set:
             raise RelayError("Unrelated staged notes exist; inspect them. Nothing was reset or committed.")
-        git(path, "add", "--", *chosen_paths)
-        staged_files = [p for p in git(path, "diff", "--cached", "--name-only", "-z").split("\0") if p]
+        if paths_to_stage:
+            git(path, "add", "--", *paths_to_stage)
+        staged_files = [p for p in git(path, "diff", "--cached", "--name-only", "--no-renames", "-z").split("\0") if p]
         if not staged_files:
             return {"status": "unchanged", "notes": str(path)}
         if set(staged_files) - chosen_set or any(is_private_artifact(p) for p in staged_files):

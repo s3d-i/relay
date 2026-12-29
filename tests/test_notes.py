@@ -229,6 +229,21 @@ class LinkTests(RepoCase):
         self.assertEqual(self.cli("notes", "links", "--repo", other)[0], 2)
         self.assertFalse((other / ".git/research-relay").exists())
 
+    def test_staged_rename_rejected_unless_both_paths_named_and_staged_deletion_allowed(self):
+        self.write("a.md", "same content for rename detection\n" * 10)
+        notes.commit(self.repo, ["a.md"], "Add a.md")
+        git(self.notes, "mv", "a.md", "b.md")
+        # Naming only destination b.md must fail because --no-renames exposes staged deletion a.md.
+        with self.assertRaises(RelayError):
+            notes.commit(self.repo, ["b.md"], "Incomplete rename")
+        # Naming both source and destination succeeds.
+        res = notes.commit(self.repo, ["a.md", "b.md"], "Rename a.md to b.md")
+        self.assertEqual(res["status"], "committed")
+        # Explicit pre-staged deletion via git rm can be committed by naming the deleted path.
+        git(self.notes, "rm", "b.md")
+        res_del = notes.commit(self.repo, ["b.md"], "Delete b.md")
+        self.assertEqual(res_del["status"], "committed")
+
 
 if __name__ == "__main__":
     unittest.main()
