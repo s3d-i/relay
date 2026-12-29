@@ -71,6 +71,46 @@ class ObserveTests(unittest.TestCase):
         # A compaction that lands just under the threshold still gets its own final reminder.
         self.assertEqual(self.run_trace([700_000, 750_000], state)[0], [None, ("final", 750_000)])
 
+    def test_last_observed_at_ignores_duplicate_and_older_timestamps(self):
+        state = {}
+        lim = limits()
+        self.assertEqual(context.observe(state, 100_000, lim, "2026-12-29T10:00:01Z"), None)
+        self.assertEqual(context.observe(state, 310_000, lim, "2026-12-29T10:00:02.500Z"), ("checkpoint", 210_000))
+        # Duplicate timestamp and older timestamps (including fractional-second / offset ISO strings) are ignored.
+        self.assertIsNone(context.observe(state, 800_000, lim, "2026-12-29T10:00:02.500Z"))
+        self.assertIsNone(context.observe(state, 800_000, lim, "2026-12-29T10:00:02Z"))
+        self.assertIsNone(context.observe(state, 800_000, lim, "2026-12-29T19:00:02.100+09:00"))
+        self.assertFalse(state["final_sent"])
+        # Newer timestamp triggers normally.
+        self.assertEqual(context.observe(state, 800_000, lim, "2026-12-29T19:00:03+09:00"), ("final", 800_000))
+        self.assertTrue(state["final_sent"])
+
+    def test_fresh_after_blocks_pre_compaction_tail(self):
+        state = {"told": {"mode": "rhizome"}}
+        lim = limits()
+        context.observe(state, 800_000, lim, "2026-12-29T10:00:05.100Z")
+        context.replaced(state, "2026-12-29T10:00:05.200Z")
+        self.assertEqual(state, {"told": {"mode": "rhizome"}, "fresh_after": "2026-12-29T10:00:05.200Z"})
+        self.assertIsNone(context.observe(state, 800_000, lim, "2026-12-29T10:00:05.100Z"))
+        self.assertIsNone(context.observe(state, 800_000, lim, "2026-12-29T10:00:05.200Z"))
+        self.assertNotIn("final_sent", state)
+        self.assertEqual(context.observe(state, 760_000, lim, "2026-12-29T10:00:05.900Z"), ("final", 760_000))
+
+    def test_threshold_change_rearms_final_sent_up_and_down(self):
+        state = {}
+        low = limits(600_000)   # final = 450_000
+        high = limits(1_000_000)  # final = 750_000
+        self.assertEqual(context.observe(state, 500_000, low), ("final", 500_000))
+        self.assertTrue(state["final_sent"])
+        # Raising the window above current usage clears final_sent so crossing 750K fires final again.
+        self.assertIsNone(context.observe(state, 520_000, high))
+        self.assertFalse(state["final_sent"])
+        self.assertEqual(context.observe(state, 760_000, high), ("final", 760_000))
+        self.assertTrue(state["final_sent"])
+        # Lowering the threshold triggers final on the next observation past the tighter ceiling.
+        tight = limits(1_000_000, warn_fraction=0.5)  # final = 500_000
+        self.assertEqual(context.observe(state, 770_000, tight), ("final", 770_000))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,7 +22,7 @@ def parser():
     q.add_argument("--agent", required=True, **agent)
     q.add_argument("--uninstall", action="store_true", help="remove the skill symlink and relay's hook entries")
     q.add_argument("--print", action="store_true", help="print the hooks JSON instead of installing")
-    q = sub.add_parser("on", help="activate the policy for this repository")
+    q = sub.add_parser("on", help="activate the policy for this repository (per agent or defaults)")
     q.add_argument("--repo", default=".")
     q.add_argument("--mode", choices=policy.MODES, default="rhizome",
                    help="rhizome: reminders only (default); autoresearch: also block compaction and "
@@ -30,14 +30,32 @@ def parser():
     q.add_argument("--agent", **agent)
     q.add_argument("--window", type=int, help="context window in tokens (default: what the transcript reports)")
     q.add_argument("--compact-limit", type=int, help="the agent's own compaction ceiling, if below the window")
+    q.add_argument("--compact-limit-scope", choices=policy.SCOPES,
+                   help="how --compact-limit is measured: total (default) or body_after_prefix")
     q.add_argument("--warn-fraction", type=float, help="final reminder at this fraction of the ceiling (default 0.75)")
     q.add_argument("--reserve", type=int, help="tokens the final reminder leaves free at least (default 100000)")
     q.add_argument("--checkpoint-fraction", type=float,
                    help="a reminder every this fraction of the ceiling in growth (default 0.2; 0 turns them off)")
-    q = sub.add_parser("off", help="deactivate the policy (file kept)")
+    q = sub.add_parser("off", help="deactivate the policy globally or for --agent (file kept)")
     q.add_argument("--repo", default=".")
-    q = sub.add_parser("status", help="policy, hooks files, per-session usage, notes; exit 2 when inactive")
+    q.add_argument("--agent", **agent, help="deactivate only this harness without disabling other harnesses")
+    q = sub.add_parser("status", help="policy, hooks files, bounded session usage, notes; exit 2 when inactive")
     q.add_argument("--repo", default=".")
+    q.add_argument("--agent", **agent, help="inspect effective status and sessions for one agent")
+    q.add_argument("--limit", type=int, default=20, help="maximum recent main sessions to show (default 20)")
+    q.add_argument("--all-sessions", action="store_true",
+                   help="show all sessions including workers and legacy files without --limit")
+    q = sub.add_parser("sessions", help="gc aged inactive session files")
+    q.add_argument("action", choices=("gc",))
+    q.add_argument("--repo", default=".")
+    gc_mode = q.add_mutually_exclusive_group()
+    gc_mode.add_argument("--dry-run", action="store_true",
+                         help="report eligible session files without deleting them (default)")
+    gc_mode.add_argument("--apply", action="store_true", help="delete eligible unlocked session files")
+    q.add_argument("--days", type=float, default=30,
+                   help="age threshold in days for main sessions (default 30)")
+    q.add_argument("--worker-days", type=float, default=7,
+                   help="age threshold in days for subagent sessions (default 7)")
     q = sub.add_parser("hook", help="hook entry point: payload JSON on stdin, output JSON on stdout")
     q.add_argument("--agent", required=True, **agent)
     q.add_argument("--repo", help="the repository the hook belongs to (default: $CLAUDE_PROJECT_DIR for claude, "
@@ -59,28 +77,77 @@ def parser():
     return p
 
 
-def status(repo):
+def status(repo, agent=None, limit=20, all_sessions=False):
     runtime = runtime_dir(repo)
     current = policy.load(runtime)
-    active = bool(current and current.get("active"))
+    active = policy.is_active(current, agent)
+    current_mode = policy.mode(current, agent) if active else None
+    agents_summary = {}
+    for name in backends.NAMES:
+        eff = policy.effective(current, name)
+        agents_summary[name] = {
+            key: eff[key]
+            for key in ("active", "mode", "context_window", "compact_limit", "compact_limit_scope",
+                        "warn_fraction", "reserve", "checkpoint_fraction")
+        }
+    shown_sessions, session_summary, session_warnings = policy.sessions_view(
+        runtime, agent=agent, limit=limit, all_sessions=all_sessions
+    )
     try:
         found = notes.inspect(repo)
     except RelayError as exc:  # a notes problem must not hide the policy
         found = {"error": str(exc)}
-    return {"policy": current, "active": active, "mode": policy.mode(current) if active else None,
-            "warnings": install.warnings(repo, current) + notes.warnings(repo), "hooks": install.hooks_status(repo),
-            "sessions": policy.sessions(runtime), "notes": found}
+    return {
+        "policy": current,
+        "active": active,
+        "mode": current_mode,
+        "agents": agents_summary,
+        "warnings": install.warnings(repo, current, agent=agent) + session_warnings + notes.warnings(repo),
+        "hooks": install.hooks_status(repo),
+        "session_summary": session_summary,
+        "sessions": shown_sessions,
+        "notes": found,
+    }
 
 
 def switch_on(args):
     runtime = runtime_dir(args.repo)
     before = policy.load(runtime)
-    value = policy.enable(runtime, args.mode, args.agent, args.window, args.warn_fraction, args.reserve,
-                          args.compact_limit, args.checkpoint_fraction)
-    was = policy.mode(before) if before and before.get("active") else None
-    # Printed, not stored: a bare `on` used to mean autoresearch, so a mode change is said out loud.
-    return {**value, **({"previous_mode": was} if was and was != value["mode"] else {}),
-            "warnings": install.warnings(args.repo, value)}
+    was = policy.mode(before, args.agent) if policy.is_active(before, args.agent) else None
+    stored = policy.enable(
+        runtime, args.mode, args.agent, args.window, args.warn_fraction, args.reserve,
+        args.compact_limit, args.checkpoint_fraction, args.compact_limit_scope,
+    )
+    if args.agent is not None:
+        eff = policy.effective(stored, args.agent)
+        view = {
+            "mode": eff["mode"],
+            "agent": args.agent,
+            "context_window": eff["context_window"],
+            "compact_limit": eff["compact_limit"],
+            "compact_limit_scope": eff["compact_limit_scope"],
+            "warn_fraction": eff["warn_fraction"],
+            "reserve": eff["reserve"],
+            "checkpoint_fraction": eff["checkpoint_fraction"],
+        }
+    else:
+        defs = stored["defaults"]
+        view = {
+            "mode": defs["mode"],
+            "agent": None,
+            "context_window": defs.get("context_window"),
+            "compact_limit": defs.get("compact_limit"),
+            "compact_limit_scope": defs.get("compact_limit_scope", "total"),
+            "warn_fraction": defs["warn_fraction"],
+            "reserve": defs["reserve"],
+            "checkpoint_fraction": defs["checkpoint_fraction"],
+        }
+    return {
+        **stored,
+        **view,
+        **({"previous_mode": was} if was and was != view["mode"] else {}),
+        "warnings": install.warnings(args.repo, stored, agent=args.agent),
+    }
 
 
 def notes_command(args):
@@ -140,10 +207,13 @@ def main(argv=None):
         elif args.cmd == "on":
             value = switch_on(args)
         elif args.cmd == "off":
-            value = policy.disable(runtime_dir(args.repo))
+            value = policy.disable(runtime_dir(args.repo), args.agent)
         elif args.cmd == "status":
-            value = status(args.repo)
+            value = status(args.repo, args.agent, args.limit, args.all_sessions)
             code = 0 if value["active"] else 2
+        elif args.cmd == "sessions":
+            value = policy.gc_sessions(runtime_dir(args.repo), apply=args.apply,
+                                       days=args.days, worker_days=args.worker_days)
         else:
             value = notes_command(args)
             if args.cmd == "notes" and args.action == "lint" and args.strict and not value["ok"]:

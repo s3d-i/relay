@@ -136,9 +136,19 @@ class NotesTests(RepoCase):
 
     def test_unrelated_staged_and_invalid_paths_rejected(self):
         path = Path(notes.init(self.repo)["notes"])
-        for name in (".", "../outside.md", ":(glob)*", "/etc/passwd", "missing.md"):
+        (path / "subdir").mkdir()
+        (path / "subdir/note.md").write_text("draft inside directory")
+        for name in (".", "../outside.md", ":(glob)*", "/etc/passwd", "missing.md", "subdir", "subdir/"):
             with self.subTest(name=name), self.assertRaises(RelayError):
                 notes.commit(self.repo, [name], "reject")
+        self.assertEqual(git(path, "diff", "--cached", "--name-only"), "")
+        # A tracked directory whose files were deleted on disk is still rejected as a directory --path.
+        notes.commit(self.repo, ["RESEARCH.md", "subdir/note.md"], "commit nested file")
+        (path / "subdir/note.md").unlink()
+        (path / "subdir").rmdir()
+        with self.assertRaisesRegex(RelayError, "not directories"):
+            notes.commit(self.repo, ["subdir"], "reject deleted directory")
+        self.assertEqual(git(path, "diff", "--cached", "--name-only"), "")
         (path / "other.md").write_text("staged by somebody")
         git(path, "add", "other.md")
         with self.assertRaisesRegex(RelayError, "Unrelated staged"):

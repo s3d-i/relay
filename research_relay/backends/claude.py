@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 from . import (
-    HOOK_EVENTS,
+    HarnessFacets,
     format_context,
     format_error as _format_error,
     hook_map,
@@ -13,15 +13,29 @@ from . import (
     last_value,
     merge_hooks,
     parse_payload,
+    payload_subagent_id,
     strip_hooks,
 )
+from ..context import WARN_FRACTION
 from ..state import RelayError, read_json, write_json
 
 
-NAME = "claude"
-SKILL_DIR = ".claude/skills"
-HOOKS_FILE = ".claude/settings.local.json"
-REPORTS_WINDOW = False  # neither the transcript nor hook payloads carry it; the policy supplies it
+FACETS = HarnessFacets(
+    name="claude",
+    pinned_version="2.1.299",
+    hook_events=("SessionStart", "UserPromptSubmit", "PostToolUse", "PreCompact"),
+    reports_window=False,
+    supports_precompact=True,
+    default_warn_fraction=WARN_FRACTION,
+    skill_dir=".claude/skills",
+    hooks_file=".claude/settings.local.json",
+)
+NAME = FACETS.name
+SKILL_DIR = FACETS.skill_dir
+HOOKS_FILE = FACETS.hooks_file
+HOOK_EVENTS = FACETS.hook_events
+REPORTS_WINDOW = FACETS.reports_window
+DEFAULT_WARN_FRACTION = FACETS.default_warn_fraction
 USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
 
 
@@ -41,13 +55,13 @@ def project_dir(environ):
 
 
 def render_hooks(command):
-    return {"hooks": hook_map(command)}
+    return {"hooks": hook_map(command, HOOK_EVENTS)}
 
 
 def install_hooks(repo, command):
     path = hooks_file(repo)
     current = read_json(path, {})  # foreign keys in settings.local.json survive untouched
-    changed = merge_hooks(current.setdefault("hooks", {}), hook_map(command))
+    changed = merge_hooks(current.setdefault("hooks", {}), hook_map(command, HOOK_EVENTS))
     if changed:
         write_json(path, current)
     return {"hooks_file": str(path), "hooks_changed": changed}
@@ -70,7 +84,11 @@ def hooks_installed(repo, command):
         current = read_json(hooks_file(repo), {})
     except RelayError:
         return False
-    return installed(current.get("hooks"), hook_map(command))
+    return installed(current.get("hooks"), hook_map(command, HOOK_EVENTS))
+
+
+def detect_subagent(payload):
+    return True if payload_subagent_id(payload) else None
 
 
 def format_error(event, message):

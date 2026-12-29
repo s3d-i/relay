@@ -75,8 +75,8 @@ class InstallTests(RepoCase):
         written = json.loads(hooks_file.read_text())
         self.assertEqual(written["description"], codex.DESCRIPTION)
         hooks = written["hooks"]
-        # The stale Stop and PreToolUse entries from an older relay are gone.
-        self.assertEqual(set(hooks), {"SessionStart", "UserPromptSubmit", "PostToolUse", "PreCompact"})
+        # The stale Stop and PreToolUse entries from an older relay are gone; PostCompact is installed for 0.179.0.
+        self.assertEqual(set(hooks), {"SessionStart", "UserPromptSubmit", "PostToolUse", "PreCompact", "PostCompact"})
         self.assertEqual(len(hooks["PreCompact"]), 1)
         command = hooks["PreCompact"][0]["hooks"][0]["command"]
         self.assertEqual(command, codex.hook_command(LAUNCHER, self.repo))

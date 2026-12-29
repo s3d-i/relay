@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from . import backends
+from . import backends, policy
 from .state import RelayError, git, toplevel
 
 
@@ -12,8 +12,8 @@ LAUNCHER = SKILL / "scripts/relay.py"
 
 
 def ignore_rules(backend):
-    # The hooks file is local-only for both agents: absolute paths (codex), local settings (claude).
-    return (f"/{backend.SKILL_DIR}/research-relay", f"/{backend.HOOKS_FILE}", "/artifacts/private/")
+    # The hooks file is local-only for all agents: absolute paths (codex, antigravity), local settings (claude).
+    return (f"/{backend.FACETS.skill_dir}/research-relay", f"/{backend.FACETS.hooks_file}", "/artifacts/private/")
 
 
 def patch_gitignore(repo, rules):
@@ -33,7 +33,7 @@ def patch_gitignore(repo, rules):
 
 
 def skill_link(repo, backend):
-    target = repo / backend.SKILL_DIR / "research-relay"
+    target = repo / backend.FACETS.skill_dir / "research-relay"
     installed = target.is_symlink() and target.resolve() == SKILL
     if not installed and (target.exists() or target.is_symlink()):
         raise RelayError(f"Existing skill preserved; inspect manually: {target}")
@@ -72,7 +72,7 @@ def _uninstall(repo, agent, backend):
         if kept:
             result["skill_kept"] = kept
     else:
-        target = repo / backend.SKILL_DIR / "research-relay"
+        target = repo / backend.FACETS.skill_dir / "research-relay"
         # relay's link from this or another relay checkout; a link only, so its target is never touched.
         if target.is_symlink() and (target.resolve() == SKILL
                                     or os.readlink(target).rstrip("/").endswith("skills/research-relay")):
@@ -96,23 +96,49 @@ def present(backend, repo):
     return backend.hooks_present(repo)
 
 
-def warnings(repo, policy=None):
+def _targets_agent(current, name, hooks_exist):
+    if not current or not current.get("active"):
+        return False
+    if current.get("version") == 3:
+        return name in (current.get("agents") or {}) or hooks_exist
+    target = current.get("agent")
+    return target == name or (target is None and hooks_exist)
+
+
+def warnings(repo, current=None, agent=None):
     repo = toplevel(repo)
-    active = bool(policy and policy.get("active"))
+    repo_active = policy.is_active(current)
     result = []
-    for name in backends.NAMES:
+    if current and current.get("active") and current.get("version") != 3 and current.get("agent"):
+        pinned = current["agent"]
+        if agent is not None and agent != pinned:
+            result.append(f"Legacy v2 policy targets {pinned!r}, not {agent!r}; {agent} runs in rhizome mode "
+                          f"without {pinned}'s window or compaction limit. Run relay on --agent {agent} to migrate "
+                          "to policy v3.")
+        elif agent is None:
+            result.append(f"Legacy v2 policy targets only {pinned!r}; other harnesses run in rhizome mode without "
+                          f"{pinned}'s window or compaction limit. Run relay on --agent <name> to migrate to "
+                          "policy v3.")
+    names = (agent,) if agent is not None else backends.NAMES
+    for name in names:
         backend = backends.get(name)
         try:
-            result.extend(backend.warnings(repo, policy))
-            if not present(backend, repo):
+            has_hooks = present(backend, repo)
+            eff = policy.effective(current, name) if _targets_agent(current, name, has_hooks) else None
+            result.extend(backend.warnings(repo, eff))
+            if not has_hooks:
                 continue
             if not backend.hooks_installed(repo, backend.hook_command(LAUNCHER, repo)):
                 result.append(f"relay's {name} hooks run a different command than this relay writes (an older "
                               f"relay, another checkout or another Python); run install --agent {name} again "
                               "unless that is intended.")
-            if not active:
+            eff_active = policy.is_active(current, name)
+            if not repo_active:
                 result.append(f"relay's {name} hooks are installed but relay is off here. If the notes moved to "
                               f"another repository, remove them with install --uninstall --agent {name}.")
+            elif not eff_active:
+                result.append(f"relay's {name} hooks are installed but relay is off for {name} here "
+                              f"(agents.{name}.active is false).")
         except PermissionError:
             result.append(f"{name} hook settings are not readable in this environment.")
     return result

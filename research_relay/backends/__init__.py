@@ -1,7 +1,9 @@
-"""Agent backends and the helpers they share."""
+"""Agent backends, frozen harness facets, and shared hook/transcript helpers."""
 
+from dataclasses import dataclass
 import importlib
 import json
+import os
 from pathlib import Path
 
 from ..state import RelayError, read_json, write_json
@@ -14,20 +16,56 @@ TAIL = 256 * 1024
 WHOLE = 4 * 1024 * 1024
 
 
+@dataclass(frozen=True)
+class HarnessFacets:
+    name: str
+    pinned_version: str
+    hook_events: tuple[str, ...]
+    reports_window: bool
+    supports_precompact: bool
+    default_warn_fraction: float
+    skill_dir: str
+    hooks_file: str
+
+
 def get(name):
     if name not in NAMES:
         raise RelayError(f"Unknown agent {name!r}; choose one of {', '.join(NAMES)}.")
     return importlib.import_module("." + name, __name__)
 
 
-def parse_payload(payload):
+def env_is_subagent(environ=None):
+    env = os.environ if environ is None else environ
+    if env.get("RELAY_ROLE", "").strip().casefold() == "subagent":
+        return True
+    return env.get("T3CODE_THREAD_ID", "").strip().startswith("thread:delegated-task:")
+
+
+def payload_subagent_id(payload, *, session_key="session_id", agent_key="agent_id"):
+    session_id = payload.get(session_key)
+    if payload.get("parentConversationId"):
+        return str(payload.get(agent_key) or payload.get("agentId") or session_id or payload["parentConversationId"])
+    agent_id = payload.get(agent_key) or payload.get("agentId")
+    if agent_id:
+        return str(agent_id)
+    if payload.get("isSubagent") is True:
+        return str(session_id or "subagent")
+    role = payload.get("role")
+    if isinstance(role, str) and role.strip().casefold() == "subagent":
+        return str(session_id or "subagent")
+    if env_is_subagent():
+        return str(session_id or "subagent")
+    return None
+
+
+def parse_payload(payload, *, inspect_transcript=True):
     """Normalize Claude Code / Codex hook stdin JSON to relay's internal keys."""
     return {
         "event": payload.get("hook_event_name"),
         "session_id": payload.get("session_id"),
         "cwd": payload.get("cwd"),
         "transcript_path": payload.get("transcript_path"),
-        "agent_id": payload.get("agent_id"),
+        "agent_id": payload_subagent_id(payload),
         "source": payload.get("source"),
     }
 
@@ -51,10 +89,10 @@ def hooks_present(path):
     return present(current.get("hooks"))
 
 
-def hook_map(command):
-    """The hooks fragment both agents accept."""
+def hook_map(command, events=HOOK_EVENTS):
+    """The hooks fragment Claude Code and Codex accept."""
     return {event: [{"hooks": [{"type": "command", "command": command, "timeout": TIMEOUT}]}]
-            for event in HOOK_EVENTS}
+            for event in events}
 
 
 def _our_hook(hook):

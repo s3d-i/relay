@@ -338,21 +338,31 @@ def commit(repo, paths, message):
         chosen_paths = []
         for name in paths:
             rel = Path(name)
-            if rel.is_absolute() or ".." in rel.parts or name.startswith(":") or rel.as_posix() == ".":
+            rel_posix = rel.as_posix()
+            if not name.strip() or rel.is_absolute() or ".." in rel.parts or name.startswith(":") or rel_posix == ".":
                 raise RelayError("Notes paths must be explicit relative filenames.")
             if is_private_artifact(rel):
                 raise RelayError("Private human input artifacts must never be committed; commit only summaries and references.")
-            if not (path / rel).exists():
-                git(path, "ls-files", "--error-unmatch", "--", str(rel))  # a deletion is a valid change
-            chosen_paths.append(str(rel))
+            target = path / rel
+            if target.is_dir():
+                raise RelayError(f"Notes paths must name files, not directories: {rel_posix}")
+            if not target.exists() and not target.is_symlink():
+                tracked = [p for p in git(path, "ls-files", "-z", "--", rel_posix).split("\0") if p]
+                if not tracked:
+                    raise RelayError(f"Notes path does not exist: {rel_posix}")
+                if tracked != [rel_posix]:
+                    raise RelayError(f"Notes paths must name files, not directories: {rel_posix}")
+            chosen_paths.append(rel_posix)
+        chosen_set = set(chosen_paths)
         staged = set(git(path, "diff", "--cached", "--name-only", "-z").split("\0")) - {""}
-        if staged - set(chosen_paths):
+        if staged - chosen_set:
             raise RelayError("Unrelated staged notes exist; inspect them. Nothing was reset or committed.")
         git(path, "add", "--", *chosen_paths)
-        staged_after = git(path, "diff", "--cached", "--name-only")
-        if not staged_after:
+        staged_files = [p for p in git(path, "diff", "--cached", "--name-only", "-z").split("\0") if p]
+        if not staged_files:
             return {"status": "unchanged", "notes": str(path)}
-        staged_files = staged_after.splitlines()
+        if set(staged_files) - chosen_set or any(is_private_artifact(p) for p in staged_files):
+            raise RelayError("Staged notes paths do not match --path files; inspect the index. Nothing was committed.")
         # A failed Git hook/identity check intentionally leaves the draft and index intact.
         git(path, "commit", "-m", message)
         result = {"status": "committed", "notes": str(path), "commit": git(path, "rev-parse", "HEAD"),

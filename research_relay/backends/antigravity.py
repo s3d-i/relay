@@ -8,17 +8,27 @@ import shlex
 import shutil
 import sys
 
-from . import TIMEOUT, _our_hook, last_value
+from . import TIMEOUT, HarnessFacets, _our_hook, last_value, payload_subagent_id
 from ..state import RelayError, read_json, write_json
 
 
-NAME = "antigravity"
-SKILL_DIR = ".agent/skills"
-HOOKS_FILE = ".agents/hooks.json"
+FACETS = HarnessFacets(
+    name="antigravity",
+    pinned_version="1.6.3",
+    hook_events=("SessionStart", "PreInvocation"),
+    reports_window=False,
+    supports_precompact=False,
+    default_warn_fraction=0.5,  # no PreCompact hook: fire closeout earlier (500K on a 1M window) before auto-compaction
+    skill_dir=".agent/skills",
+    hooks_file=".agents/hooks.json",
+)
+NAME = FACETS.name
+SKILL_DIR = FACETS.skill_dir
+HOOKS_FILE = FACETS.hooks_file
 HOOK_NAME = "research-relay"
-HOOK_EVENTS = ("SessionStart", "PreInvocation")
-REPORTS_WINDOW = False  # transcripts log token counts but not the context window; the policy supplies it
-DEFAULT_WARN_FRACTION = 0.5  # no PreCompact hook: fire closeout earlier (500K on a 1M window) before auto-compaction
+HOOK_EVENTS = FACETS.hook_events
+REPORTS_WINDOW = FACETS.reports_window
+DEFAULT_WARN_FRACTION = FACETS.default_warn_fraction
 USAGE_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
 SESSION_GUARD = "Main thread only (if you are a delegated worker, ignore this and follow your caller's brief)."
 SUBAGENT_HEAD_LINES = 12
@@ -227,19 +237,7 @@ def uninstall_skill(repo, skill_src):
 
 
 def _payload_subagent_id(payload):
-    session_id = payload.get("conversationId")
-    if payload.get("parentConversationId"):
-        return str(payload.get("agentId") or session_id or payload["parentConversationId"])
-    if payload.get("agentId"):
-        return str(payload["agentId"])
-    if payload.get("isSubagent") is True:
-        return str(session_id or "subagent")
-    role = payload.get("role")
-    if isinstance(role, str) and role.strip().casefold() == "subagent":
-        return str(session_id or "subagent")
-    if os.environ.get("RELAY_ROLE", "").strip().casefold() == "subagent":
-        return str(session_id or "subagent")
-    return None
+    return payload_subagent_id(payload, session_key="conversationId", agent_key="agentId")
 
 
 def _transcript_candidates(transcript_path):
@@ -351,10 +349,12 @@ def _extract_user_body(content):
 
 
 def detect_subagent(payload):
-    """Classify Antigravity transcripts structurally without matching hook injections or user prose.
+    """Classify Antigravity sessions via deterministic payload/env signals first, then initial transcript steps.
 
     Returns True (subagent), False (confirmed main thread), or None (transcript not ready yet).
     """
+    if payload.get("agent_id") or _payload_subagent_id(payload):
+        return True
     transcript_path = payload.get("transcript_path") or payload.get("transcriptPath")
     steps, _ = _read_transcript_steps(transcript_path)
     if not steps:

@@ -1,11 +1,13 @@
-"""Codex Desktop: .codex/hooks.json, rollout token_count records."""
+"""Codex: .codex/hooks.json, rollout token_count / token_usage_record & session_meta."""
 
+import json
+import os
 from pathlib import Path
 import shlex
 import sys
 
 from . import (
-    HOOK_EVENTS,
+    HarnessFacets,
     format_context,
     format_error as _format_error,
     hook_map,
@@ -13,19 +15,35 @@ from . import (
     installed,
     last_value,
     merge_hooks,
-    parse_payload,
+    parse_payload as _parse_payload,
+    payload_subagent_id,
     strip_hooks,
 )
+from ..context import WARN_FRACTION
 from ..state import RelayError, read_json, write_json
 
 
-NAME = "codex"
-SKILL_DIR = ".agents/skills"
-HOOKS_FILE = ".codex/hooks.json"
-REPORTS_WINDOW = True  # the rollout carries model_context_window
+FACETS = HarnessFacets(
+    name="codex",
+    pinned_version="0.179.0",
+    hook_events=("SessionStart", "UserPromptSubmit", "PostToolUse", "PreCompact", "PostCompact"),
+    reports_window=True,
+    supports_precompact=True,
+    default_warn_fraction=WARN_FRACTION,
+    skill_dir=".agents/skills",
+    hooks_file=".codex/hooks.json",
+)
+NAME = FACETS.name
+SKILL_DIR = FACETS.skill_dir
+HOOKS_FILE = FACETS.hooks_file
+HOOK_EVENTS = FACETS.hook_events
+REPORTS_WINDOW = FACETS.reports_window
+DEFAULT_WARN_FRACTION = FACETS.default_warn_fraction
 TRUST = "Open the project in Codex and trust the hooks with /hooks; untrusted hooks never run."
 DESCRIPTION = ("research-relay: reminders that keep the research notes connected; optional auto-research mode "
                "(no compaction, fresh-context subagents, closeout).")
+SUBAGENT_HEAD_LINES = 12
+SUBAGENT_MAX_LINE_BYTES = 128 * 1024
 
 
 def hooks_file(repo):
@@ -43,13 +61,13 @@ def project_dir(environ):
 
 
 def render_hooks(command):
-    return {"description": DESCRIPTION, "hooks": hook_map(command)}
+    return {"description": DESCRIPTION, "hooks": hook_map(command, HOOK_EVENTS)}
 
 
 def install_hooks(repo, command):
     path = hooks_file(repo)
     current = read_json(path, {})  # a non-JSON file is foreign: RelayError, nothing written
-    changed = merge_hooks(current.setdefault("hooks", {}), hook_map(command))
+    changed = merge_hooks(current.setdefault("hooks", {}), hook_map(command, HOOK_EVENTS))
     if current.get("description") != DESCRIPTION and "research-relay" in str(current.get("description", DESCRIPTION)):
         current["description"], changed = DESCRIPTION, True  # ours or absent: refresh; foreign: keep
     if changed:
@@ -77,7 +95,59 @@ def hooks_installed(repo, command):
         current = read_json(hooks_file(repo), {})
     except RelayError:
         return False
-    return installed(current.get("hooks"), hook_map(command))
+    return installed(current.get("hooks"), hook_map(command, HOOK_EVENTS))
+
+
+def _is_subagent_source(value):
+    if isinstance(value, str):
+        return value.strip().casefold() == "subagent"
+    if isinstance(value, dict):
+        return "subagent" in {str(k).casefold() for k in value}
+    return False
+
+
+def detect_subagent(payload):
+    """Detect Codex subagents via payload/env first, then rollout head session_meta.thread_source."""
+    if payload_subagent_id(payload):
+        return True
+    transcript_path = payload.get("transcript_path")
+    if not transcript_path or not isinstance(transcript_path, (str, os.PathLike)):
+        return None
+    candidate = Path(transcript_path)
+    try:
+        if not candidate.is_file():
+            return None
+        with candidate.open("rb") as src:
+            for _ in range(SUBAGENT_HEAD_LINES):
+                raw = src.readline(SUBAGENT_MAX_LINE_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > SUBAGENT_MAX_LINE_BYTES:
+                    chunk = raw
+                    while chunk and not chunk.endswith(b"\n"):
+                        chunk = src.readline(SUBAGENT_MAX_LINE_BYTES + 1)
+                    continue
+                try:
+                    item = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if not isinstance(item, dict) or item.get("type") != "session_meta":
+                    continue
+                meta = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+                if _is_subagent_source(meta.get("thread_source")) or _is_subagent_source(item.get("thread_source")):
+                    return True
+                return False
+    except OSError:
+        return None
+    return None
+
+
+def parse_payload(payload, *, inspect_transcript=True):
+    parsed = _parse_payload(payload, inspect_transcript=False)
+    if parsed["agent_id"] is None and inspect_transcript:
+        if detect_subagent(parsed) is True:
+            parsed["agent_id"] = str(parsed["session_id"] or "subagent")
+    return parsed
 
 
 def format_error(event, message):
@@ -86,10 +156,16 @@ def format_error(event, message):
 
 def warnings(repo, policy):
     # Codex resolves its compaction ceiling across -c, project, profile and user config; relay does not read it.
-    if policy and policy.get("active") and policy.get("agent") == NAME and not policy.get("compact_limit"):
-        return ["No --compact-limit: relay does not know Codex's automatic compaction ceiling "
-                "(model_auto_compact_token_limit), so reminders are computed from the context window alone."]
-    return []
+    if not (policy and policy.get("active") and policy.get("agent") == NAME):
+        return []
+    notes = []
+    if not policy.get("compact_limit"):
+        notes.append("No --compact-limit: relay does not know Codex's automatic compaction ceiling "
+                     "(model_auto_compact_token_limit), so reminders are computed from the context window alone.")
+    if policy.get("compact_limit_scope") == "body_after_prefix":
+        notes.append("compact_limit_scope is 'body_after_prefix': Codex measures that limit as token growth after "
+                     "the carried prefix, whereas relay compares total context usage against absolute thresholds.")
+    return notes
 
 
 def block_compaction(reason):
@@ -101,11 +177,33 @@ def read_usage(transcript_path):
 
 
 def _usage(item):
-    if item["type"] != "event_msg" or item["payload"]["type"] != "token_count":
+    if not isinstance(item, dict):
         return None
-    info = item["payload"]["info"]
-    if info is None:
+    kind = item.get("type")
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+    if kind == "event_msg":
+        pkind = payload.get("type")
+        if pkind == "token_count":
+            info = payload.get("info")
+        elif pkind == "token_usage_record":
+            info = payload.get("info") if "info" in payload else (payload.get("token_usage_record") or payload)
+        else:
+            return None
+    elif kind == "token_usage_record":
+        info = payload or item.get("token_usage_record") or item
+    else:
         return None
-    # last_token_usage already includes cached input and reasoning; never sum totals.
-    return {"used": int(info["last_token_usage"]["total_tokens"]),
-            "window": info.get("model_context_window"), "observed_at": item.get("timestamp")}
+    if not isinstance(info, dict):
+        return None
+    record = info.get("last_token_usage") or info.get("token_usage_record")
+    if isinstance(record, dict) and isinstance(record.get("last_token_usage"), dict):
+        record = record["last_token_usage"]
+    total = record.get("total_tokens") if isinstance(record, dict) else info.get("total_tokens")
+    if total is None:
+        return None
+    window = info.get("model_context_window")
+    if window is None and isinstance(record, dict):
+        window = record.get("model_context_window")
+    # last_token_usage already includes cached input and reasoning; never sum cumulative totals.
+    return {"used": int(total), "window": window,
+            "observed_at": item.get("timestamp") or info.get("timestamp")}

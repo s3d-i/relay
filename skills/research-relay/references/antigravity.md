@@ -1,6 +1,6 @@
 # Antigravity
 
-Pinned: Antigravity CLI 1.5.12 (`agy --version`). relay does not check the build at runtime.
+Pinned: Antigravity CLI 1.6.3 (`agy --version`). relay does not check the build at runtime.
 After an upgrade, re-verify the facts below against Antigravity's hooks and customization docs.
 
 ## Install
@@ -26,9 +26,9 @@ python3 -m research_relay on      --repo /path/to/project --mode autoresearch --
 The command is `python3 <abs-relay-checkout>/skills/research-relay/scripts/relay.py hook --agent antigravity --repo <abs-project>`.
 Hooks run with their process cwd set to `<project>/.agents` and no project env var, so paths are
 absolute and `--repo` names the project the hooks belong to. Timeout 5 s. Events: `SessionStart`,
-`PreInvocation`. `install --print` shows the JSON without writing; `install --uninstall` removes
-relay's skill directory and hook entries, deleting `.agents/hooks.json` only when nothing else is
-left in it.
+`PreInvocation` (no `Stop` hook is registered, avoiding an extra subprocess on every turn).
+`install --print` shows the JSON without writing; `install --uninstall` removes relay's skill
+directory and hook entries, deleting `.agents/hooks.json` only when nothing else is left in it.
 
 `--window`: Antigravity transcripts log token counts per `PLANNER_RESPONSE` step, not the model's
 context window, so the policy supplies it. Without `--window` there are no context reminders and
@@ -36,10 +36,11 @@ context window, so the policy supplies it. Without `--window` there are no conte
 
 `--compact-limit`: only when Antigravity's own compaction ceiling sits below `--window`.
 
-## Verified facts (1.5.12)
+## Verified facts (1.6.3)
 
 Checked against Antigravity's built-in `agy-customizations` docs (`docs/hooks.md`, `docs/skills.md`)
-and live headless sessions (`agy -p`) whose hooks logged their payloads and transcripts.
+and live CLI (`agy -p`) and T3 Code ACP (`agy acp`) sessions whose hooks logged their payloads and
+transcripts.
 
 - Hook payloads on stdin use camelCase (`hookEventName`, `conversationId`, `cwd`,
   `workspacePaths`, `transcriptPath`, `modelName`, `lastUserInput`, `invocationNum`,
@@ -63,14 +64,18 @@ and live headless sessions (`agy -p`) whose hooks logged their payloads and tran
   observed usage (>= 25% of ceiling and < 50% of prior usage) injects a suspected-compaction
   recovery and closeout notice.
 - Antigravity hook payloads carry no guaranteed `agent_id` field, and subagents run as separate
-  conversations with their own `conversationId` and `transcriptPath`. relay detects subagents via
-  payload keys (`parentConversationId`, `agentId`, `isSubagent`, `role == "subagent"`),
-  `RELAY_ROLE=subagent`, and structured initial-step transcript inspection (skipping `SYSTEM_SDK`
-  hook steps: native subagents start with a non-SDK `SYSTEM_MESSAGE` and no `USER_INPUT`, while
-  external-orchestrator worker briefs lead with `[relay:subagent]` or `<subagent_reminder>` inside
-  `<user_request>`; cached as `is_subagent` in session state) so `PreInvocation` injects 0 tokens
-  into subagents without false-positiving on main-thread prose. Because `SessionStart` can fire
-  before step 0 is written, relay prefixes `SessionStart` with a one-line main-thread guard.
+  conversations with their own `conversationId` and `transcriptPath`. relay checks deterministic
+  subagent signals first before touching session files or transcripts: payload keys
+  (`parentConversationId`, `agentId`, `isSubagent`, `role == "subagent"`), `RELAY_ROLE=subagent`,
+  and `T3CODE_THREAD_ID` starting with `thread:delegated-task:` (set by T3 Code in `agy acp`
+  delegated children). When none of those are present, relay falls back to structured initial-step
+  transcript inspection (skipping `SYSTEM_SDK` hook steps: native subagents start with a non-SDK
+  `SYSTEM_MESSAGE` and no `USER_INPUT`, while external-orchestrator worker briefs lead with
+  `[relay:subagent]` or `<subagent_reminder>` inside `<user_request>`; cached as `is_subagent` in
+  `sessions/antigravity/<sha256[:24]>.json`) so `PreInvocation` injects 0 tokens into subagents
+  without false-positiving on main-thread prose. Because `SessionStart` can fire before step 0 is
+  written when no env/payload signal is present, relay prefixes `SessionStart` with a one-line
+  main-thread guard.
 - `.agents/hooks.json` and real skill directories under `.agent/skills/` are loaded even when
   listed in `.gitignore`.
 

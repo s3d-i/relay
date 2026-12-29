@@ -33,22 +33,27 @@ It has a core and an optional mode:
 
 ## How it works
 
-`relay on` writes a policy for the repository to `<git-common-dir>/research-relay/policy.json`.
-Every hook call reads it. If the policy is absent or `active: false`, the hook returns `{}` and
-the agent behaves as usual. Per-session state (what the session was told, last usage, reminder
-state) sits next to it.
+`relay on` writes a multi-harness v3 policy for the repository to
+`<git-common-dir>/research-relay/policy.json` (protected by `policy.lock` and atomic rename).
+Every hook call resolves the effective configuration for its own harness (`built-in harness
+defaults <- defaults <- agents.<harness>`). If the policy is absent, globally `active: false`,
+or explicitly `agents.<harness>.active: false`, the hook returns `{}` and the agent behaves as
+usual. Per-session state sits under `<git-common-dir>/research-relay/sessions/<agent>/<sha256[:24]>.json`.
 
 | Event | Rhizome | Auto-research adds | Enforced? |
 |---|---|---|---|
-| SessionStart | Injects where the notes are, that reminders will come, and a prompt to bring back items open for the human for a day or more. After `compact`: how to recover from the notes. `compact` and `clear` restart the reminder state. | The mode's rules. After `compact`: it should have been blocked; tell the human and close out. | Injection by hook; acting on it is instruction-only |
+| SessionStart | Injects where the notes are, that reminders will come, and a prompt to bring back items open for the human for a day or more. After `compact`: how to recover from the notes. `compact` and `clear` reset reminder state and mark `fresh_after`. | The mode's rules. After `compact`: it should have been blocked; tell the human and close out. | Injection by hook; acting on it is instruction-only |
 | UserPromptSubmit | First prompt of a session: the human-feedback provenance guidance. | | Instruction-only |
-| PostToolUse | Reads the tail of the transcript (last 256 KiB) for context usage and injects a checkpoint or the final reminder. | At or past the final threshold the reminder is the closeout: collect and stop workers, preserve the notes, end the turn. | Delivery by hook; acting on it is instruction-only |
-| PreCompact | | Blocks compaction, manual or automatic, also in subagents. Fails closed: an unreadable policy or an internal error still blocks. | Hook |
+| PostToolUse / PreInvocation | Reads the tail of the transcript (last 256 KiB) for context usage and injects a checkpoint or the final reminder (plus one-shot feedback guidance on the first `PreInvocation`). | At or past the final threshold the reminder is the closeout: collect and stop workers, preserve the notes, end the turn. | Delivery by hook; acting on it is instruction-only |
+| PreCompact | | Blocks compaction, manual or automatic, also in subagents. Fails closed: an unreadable repository/policy or an internal error still blocks. | Hook |
+| PostCompact | Resets reminder state and records `fresh_after` without injecting text, so pre-compaction transcript tails cannot re-trigger reminders and a subsequent `SessionStart(compact)` never duplicates recovery text. | | State reset by hook |
 
-An event that comes from a subagent (its payload carries `agent_id`) gets the compaction block
-and nothing else: reminders and session state belong to the main thread. A session that
-was already open when the policy was switched on or changed is told at its next prompt or tool
-call.
+An event from a subagent (`agent_id` / `parentConversationId` / `isSubagent` / `role=subagent`,
+`RELAY_ROLE=subagent`, `T3CODE_THREAD_ID=thread:delegated-task:*`, or subagent transcript header)
+gets the `PreCompact` block and nothing else: reminders and session state belong to the main
+thread. Events with no `session_id` run `PreCompact` enforcement only and touch no session file.
+A session already open when its effective policy is switched on or changed is told at its next
+prompt, tool call, or invocation.
 
 ### Context reminders
 
@@ -85,11 +90,13 @@ Clone relay anywhere. Commands run as `python3 <relay-checkout>/skills/research-
 or, from the checkout, `python3 -m research_relay ...`. Below, `relay` stands for either.
 
 ```sh
-relay install --repo /path/to/project --agent claude   # or --agent codex | antigravity
-relay on      --repo /path/to/project --agent claude --window 1000000
-relay on      --repo /path/to/project --agent claude --window 1000000 --mode autoresearch
-relay status  --repo /path/to/project
-relay off     --repo /path/to/project
+relay install     --repo /path/to/project --agent claude   # or --agent codex | antigravity
+relay on          --repo /path/to/project --agent claude --window 1000000
+relay on          --repo /path/to/project --agent antigravity --window 1000000 --mode autoresearch
+relay on          --repo /path/to/project --agent codex --compact-limit 600000 --mode rhizome
+relay status      --repo /path/to/project                  # [--agent <name>] [--limit 20 | --all-sessions]
+relay off         --repo /path/to/project                  # [--agent <name>]
+relay sessions gc --repo /path/to/project                  # [--dry-run | --apply] [--days 30] [--worker-days 7]
 ```
 
 `install` symlinks the skill into the project, adds `.gitignore` rules for the symlink, the
@@ -103,26 +110,34 @@ relay hooks still installed for the other agent are named. After an upgrade, run
 again: `status` reports `current: false` while the hooks file holds an older command.
 
 A hook reads the policy of the project it was installed in: `CLAUDE_PROJECT_DIR` for Claude
-Code, `hook --repo <project>` in the Codex command. Without either, or when that path is no
-longer a repository (the project moved), it falls back to the payload's `cwd`, which in Claude
-Code follows the session into whatever repository it last `cd`'d to.
+Code, `hook --repo <project>` in the Codex and Antigravity commands. Without either, or when that
+path is no longer a repository (the project moved), it falls back to the payload's `cwd`.
 
-`on` replaces the policy: omitted options return to their defaults, and a bare `on` means
-`--mode rhizome`. It takes `--mode`, `--agent`, `--window N`, `--compact-limit N`,
-`--warn-fraction F`, `--reserve N`, `--checkpoint-fraction F`, and prints `previous_mode` when
-the mode changed. `--mode autoresearch` needs `--agent`, and `--window` with `--agent claude`:
-a mode that blocks compaction must be able to deliver its closeout. A policy file written
-before modes existed is read as `autoresearch` until `on` is run again.
+`on --agent <name>` updates only `agents.<name>` inside the v3 policy (migrating an existing v2
+file on write while preserving other harnesses' entries). A bare `on` (without `--agent`) updates
+`defaults` (`--mode rhizome`) and sets top-level `active: true` while keeping per-agent entries.
+Options: `--mode`, `--agent`, `--window N`, `--compact-limit N`,
+`--compact-limit-scope {total,body_after_prefix}`, `--warn-fraction F`, `--reserve N`,
+`--checkpoint-fraction F`; `previous_mode` is printed when the target's mode changed.
+`--mode autoresearch` requires `--agent`, plus `--window` for Claude Code and Antigravity.
+`off --agent <name>` sets `agents.<name>.active = false` without disabling other harnesses; a
+bare `off` sets top-level `active: false`. Existing v2 and pre-mode policy files remain
+readable without rewriting disk, and foreign `agent` policies never leak `autoresearch`
+compaction blocks or `context_window`/`compact_limit` across harnesses.
 
-`status` prints the policy, the mode, warnings, the hooks per agent (`installed`: any relay
-entry; `current`: the entries this relay writes), per-session state (last usage with the
-thresholds it was judged against, `baseline`, `final_sent`), and the notes; exit 0 when
-active, 2 when not. It warns about hooks with an older command, hooks installed while relay is
-off (left behind after the notes moved?), and notes left behind in an attached repository.
+`status` prints the policy, `active`, `mode`, `agents` (effective per-harness settings),
+`warnings`, `hooks` per agent (`installed` and `current`), `session_summary` (`total`, `workers`,
+`legacy`, `shown`), bounded `sessions` (at most `--limit 20` recent main sessions by default, or
+`--all-sessions` to include workers and all legacy `sessions/*.json` files; corrupt session JSON
+files are skipped with a warning), and `notes`; exit 0 when active, 2 when not. Pass
+`--agent <name>` to inspect one harness's effective status and sessions. `sessions gc` defaults
+to `--dry-run` and removes unlocked session JSON files older than `--days` (default 30, or
+`--worker-days 7` for `is_subagent: true`) when `--apply` is given, preserving malformed JSON
+files and `.lock` files.
 
 The runtime does not verify the host. Correctness rests on the pinned versions below and on
-you having trusted the hooks once. If you upgrade either app, re-check the facts in the
-reference docs.
+you having trusted the hooks once. If you upgrade an app, re-check the facts in its reference
+doc.
 
 ### Claude Code, pinned 2.1.299
 
@@ -138,24 +153,26 @@ reference docs.
   to let Claude Code compact in rhizome mode.
 - Details: [references/claude-code.md](skills/research-relay/references/claude-code.md).
 
-### Codex Desktop, pinned ChatGPT.app 26.1007.71326 (bundled codex-cli 0.162.0-alpha.17.2)
+### Codex, pinned codex-cli 0.179.0
 
 - Skill link: `<project>/.agents/skills/research-relay`. Invoke with `$research-relay`.
-- Hooks: `<project>/.codex/hooks.json`. Run `install` on the machine that runs Codex; the
-  command holds absolute paths because Codex sets no project env var.
+- Hooks: `<project>/.codex/hooks.json` (`SessionStart`, `UserPromptSubmit`, `PostToolUse`,
+  `PreCompact`, `PostCompact`; `plugin_hooks` was removed in `0.179.0`). Run `install` on the
+  machine that runs Codex; the command holds absolute paths because Codex sets no project env var.
 - Trust the hooks once in the app through `/hooks`. relay does not check trust.
 - Pass `--compact-limit` with Codex's `model_auto_compact_token_limit` when that is below the
-  window; relay does not read Codex's configuration and warns while the limit is missing.
+  window (`--compact-limit-scope` defaults to `total`; `body_after_prefix` emits a status warning
+  because absolute thresholds do not match growth-after-prefix limits).
 - Details: [references/codex.md](skills/research-relay/references/codex.md).
 
-### Antigravity, pinned CLI 1.5.12–1.5.13
+### Antigravity, pinned CLI 1.6.3
 
 - Skill directory: `<project>/.agent/skills/research-relay` (`SKILL.md` copied as a regular file,
   with `scripts` and `references` symlinked back to the relay checkout because Antigravity's skill
   scanner skips symlinks).
 - Hooks: merged under `"research-relay"` in `<project>/.agents/hooks.json` (`SessionStart` and
-  `PreInvocation`). Run `install` on the machine that runs Antigravity; the command holds absolute
-  paths because Antigravity sets no project env var.
+  `PreInvocation`; no `Stop` hook is registered). Run `install` on the machine that runs
+  Antigravity; the command holds absolute paths because Antigravity sets no project env var.
 - Pass `--window`; Antigravity transcripts log token usage (`PLANNER_RESPONSE`) but not the
   context window.
 - Antigravity has no `PreCompact` hook: `--agent antigravity` defaults `--warn-fraction` to `0.5`
@@ -163,6 +180,8 @@ reference docs.
   before automatic compaction. In `autoresearch` mode, `SessionStart` states that compaction is not
   hook-blocked, and a sharp drop in observed token usage triggers a suspected-compaction closeout
   notice.
+- Subagent events silence via payload keys, `RELAY_ROLE=subagent`, and
+  `T3CODE_THREAD_ID=thread:delegated-task:*` before structured transcript-head inspection.
 - Details: [references/antigravity.md](skills/research-relay/references/antigravity.md).
 
 Then open a fresh chat in the project and invoke the skill ([SKILL.md](skills/research-relay/SKILL.md)):
@@ -189,8 +208,9 @@ from an empty tree. With no candidates it starts empty. It then adds a worktree 
 writes a template `RESEARCH.md` only if none exists. `status` shows the worktree, its `home`
 repository, uncommitted changes, the branch's `upstream` and `remote_url`,
 `private_inputs_ignored` and `tracked_private_artifacts`. `links` lists one file's outgoing
-links and backlinks. `commit` commits explicit paths only, rejects `artifacts/private/`,
-refuses when unrelated files are staged, and never pushes.
+links and backlinks. `commit` commits explicit file paths only (rejecting directory paths and
+`artifacts/private/`), refuses when unrelated files are staged, verifies the final staged path
+set before committing, and never pushes.
 
 ### Notes in another repository
 
@@ -241,22 +261,16 @@ and which grounds deserve another look. Conventions: [convention.md](skills/rese
 - Enforced by hooks, in auto-research mode only: the compaction block. Delivered by hooks: the
   reminders. Instruction-only: keeping the notes current, delegation discipline (fresh-context
   workers included), provenance rules, and acting on a reminder.
-- Usage is read at hook boundaries. A reminder arrives at the first PostToolUse after its
-  threshold, not mid-thought; a long tool-free stretch gets none. On Codex the reading can lag
-  by one model request.
-- One policy per repository and machine, written for one agent. `--window` and
-  `--compact-limit` apply to every hook call in the repository, so two different agents in one
-  repository on one machine are not supported.
-- The reminder state assumes the thresholds stay put during a session. After `relay on` changes
-  the window mid-session, the final reminder may not fire again until the context is compacted
-  or cleared.
+- Usage is read at hook boundaries. A reminder arrives at the first `PostToolUse` (or
+  `PreInvocation` on Antigravity) after its threshold, not mid-thought; on Claude Code and Codex
+  a long tool-free stretch gets none, and on Codex the reading can lag by one model request.
+- One v3 policy file per repository, with shared `defaults` and per-harness overrides under
+  `agents.<name>`. Changing the window or threshold mid-session re-evaluates `final_sent` on the
+  next fresh observation.
 - `relay off` is silent: an open session is not told that the rules stopped applying.
 - Notes are shared by every session in the repository, and in every project attached to the
   same branch, and relay does not arbitrate between writers; the skill asks for one writer of
   `RESEARCH.md` at a time.
-- Not yet captured from live sessions: worker payloads and the post-compaction SessionStart on
-  the pinned Codex build, and the post-compaction SessionStart on Claude Code. See the
-  reference docs for what each would change.
 - A hook that is not loaded, not trusted, times out or receives unparseable input enforces
   nothing, the compaction block included. `relay status` checks the file, not the app.
 - relay never pushes. Push the notes branch yourself only to a private remote, to share it between machines;

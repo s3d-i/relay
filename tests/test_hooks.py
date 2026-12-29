@@ -4,13 +4,13 @@ import subprocess
 import sys
 import unittest
 
-from base import ROOT, RepoCase
+from base import HERMETIC_ENV_KEYS, ROOT, RepoCase
 from research_relay import hooks, policy
 from research_relay.backends import antigravity, claude, codex
 
 
-# Hook subprocesses must not inherit the project of a Claude Code session running the suite.
-ENV = {key: value for key, value in os.environ.items() if key != "CLAUDE_PROJECT_DIR"}
+# Hook subprocesses must not inherit project or subagent env vars from an outer harness running the suite.
+ENV = {key: value for key, value in os.environ.items() if key not in HERMETIC_ENV_KEYS}
 
 
 def codex_lines(used, window=100000):
@@ -25,12 +25,12 @@ def codex_lines(used, window=100000):
     ]
 
 
-def claude_lines(used):
+def claude_lines(used, timestamp="2026-09-30T00:00:01Z"):
     usage = {"input_tokens": 10, "cache_read_input_tokens": used - 30,
              "cache_creation_input_tokens": 10, "output_tokens": 10}
     return [
         {"type": "user", "message": {"role": "user", "content": "hi"}},
-        {"type": "assistant", "timestamp": "2026-09-30T00:00:01Z",
+        {"type": "assistant", "timestamp": timestamp,
          "message": {"role": "assistant", "usage": usage}},
         # A subagent's record in the same file is not the main thread's usage.
         {"type": "assistant", "isSidechain": True, "message": {"role": "assistant", "usage": {"input_tokens": 7}}},
@@ -59,7 +59,11 @@ class HookCase(RepoCase):
         self.transcript = self.repo.parent / "transcript.jsonl"
 
     def on(self, mode, **kw):
-        return policy.enable(self.runtime, mode, "claude", WINDOW, reserve=RESERVE, **kw)
+        last = None
+        for agent in ("codex", "antigravity", "claude"):
+            opts = {"warn_fraction": 0.75, **kw} if agent == "antigravity" and "warn_fraction" not in kw else kw
+            last = policy.enable(self.runtime, mode, agent, WINDOW, reserve=RESERVE, **opts)
+        return last
 
     def write(self, lines):
         self.transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
@@ -189,8 +193,13 @@ class HookTests(HookCase):
         self.assertIn("continued after a compaction", recovery)
         self.assertNotIn("should have been blocked", recovery)
         self.assertNotIn("last_usage", policy.session(self.runtime, "s1"))
+        # Stale pre-compaction transcript tail is suppressed by fresh_after; new post-compaction usage fires.
+        self.assertEqual(self.hook(claude, "PostToolUse"), {})
+        self.write(claude_lines(FINAL, timestamp="2099-01-01T00:00:01Z"))
         self.assertIn("final reminder", self.text(claude, "PostToolUse"))
         self.assertIn("RESEARCH.md", self.start(claude, "s1", "clear"))
+        self.assertEqual(self.hook(claude, "PostToolUse"), {})
+        self.write(claude_lines(FINAL, timestamp="2099-01-01T00:00:02Z"))
         self.assertIn("final reminder", self.text(claude, "PostToolUse"))
         self.on("autoresearch")
         self.assertIn("should have been blocked", self.start(codex, "s2", "compact"))
@@ -199,6 +208,7 @@ class HookTests(HookCase):
         self.start(claude, "s1")
         self.assertEqual(self.hook(claude, "PostToolUse", transcript_path=None), {})
         self.assertEqual(self.hook(claude, "PostToolUse", transcript_path=str(self.repo / "absent.jsonl")), {})
+        (self.runtime / "policy.json").unlink(missing_ok=True)
         policy.enable(self.runtime)  # a bare `on`: rhizome mode, no window
         self.write(claude_lines(FINAL))
         told = self.start(claude, "s2")
@@ -616,6 +626,118 @@ class HookTests(HookCase):
             "artifacts/private/human-inputs/",
         ):
             self.assertIn(required, combined)
+
+    def test_missing_session_id_enforces_precompact_without_touching_session_files(self):
+        self.on("autoresearch")
+        self.write(claude_lines(FINAL))
+        self.assertEqual(hooks.handle({"hook_event_name": "PreCompact", "cwd": str(self.repo)}, claude)["decision"], "block")
+        self.assertFalse(hooks.handle({"hook_event_name": "PreCompact", "session_id": "", "cwd": str(self.repo)}, codex)["continue"])
+        for event in ("SessionStart", "UserPromptSubmit", "PostToolUse", "PostCompact"):
+            self.assertEqual(hooks.handle({"hook_event_name": event, "cwd": str(self.repo),
+                                           "transcript_path": str(self.transcript)}, claude), {})
+            self.assertEqual(hooks.handle({"hook_event_name": event, "session_id": "   ", "cwd": str(self.repo),
+                                           "transcript_path": str(self.transcript)}, codex), {})
+        for event in ("SessionStart", "PreInvocation"):
+            self.assertEqual(hooks.handle({"hookEventName": event, "cwd": str(self.repo),
+                                           "transcriptPath": str(self.transcript)}, antigravity), {})
+        self.assertFalse((self.runtime / "sessions").exists())
+
+    def test_parse_payload_exception_contained_and_corrupt_repo_fails_closed_on_precompact(self):
+        from unittest.mock import patch
+
+        with patch.object(codex, "parse_payload", side_effect=RuntimeError("bad payload field")):
+            err = hooks.handle({"hook_event_name": "PostToolUse", "cwd": str(self.repo)}, codex)
+            self.assertIn("bad payload field", err["systemMessage"])
+            blocked = hooks.handle({"hook_event_name": "PreCompact", "cwd": str(self.repo)}, codex)
+            self.assertFalse(blocked["continue"])
+
+        # Unreadable policy.json (chmod 000) fails closed on PreCompact when not running as root.
+        policy_file = self.runtime / "policy.json"
+        policy_file.chmod(0)
+        try:
+            if os.geteuid() != 0:
+                self.assertFalse(self.hook(codex, "PreCompact")["continue"])
+                self.assertEqual(self.hook(claude, "PreCompact")["decision"], "block")
+        finally:
+            policy_file.chmod(0o600)
+
+        # Corrupt .git metadata (not a plain non-git directory) fails closed on PreCompact.
+        broken_repo = self.repo.parent / "broken-git"
+        broken_repo.mkdir()
+        (broken_repo / ".git").write_text("gitdir: /nonexistent/gitdir\n")
+        self.assertFalse(hooks.handle(
+            {"hook_event_name": "PreCompact", "session_id": "s1", "cwd": str(broken_repo)}, codex
+        )["continue"])
+
+    def test_postcompact_resets_state_with_fresh_after_and_no_duplicate_recovery(self):
+        for backend in (codex, claude):
+            with self.subTest(agent=backend.FACETS.name):
+                sid = f"pc-{backend.FACETS.name}"
+                lines_fn = codex_lines if backend is codex else claude_lines
+                self.start(backend, sid)
+                self.write(lines_fn(FINAL))
+                self.assertIn("final reminder", self.text(backend, "PostToolUse", session_id=sid))
+                # PostCompact returns {} silently and stamps fresh_after.
+                self.assertEqual(self.hook(backend, "PostCompact", session_id=sid), {})
+                state = policy.session(self.runtime, sid, backend.FACETS.name)
+                self.assertIn("fresh_after", state)
+                self.assertNotIn("final_sent", state)
+                # Pre-compaction tail does not re-trigger closeout/final.
+                self.assertEqual(self.hook(backend, "PostToolUse", session_id=sid), {})
+                # Subsequent SessionStart(source="compact") emits one recovery message cleanly.
+                recovery = self.start(backend, sid, "compact")
+                self.assertEqual(recovery.count("continued after a compaction"), 1)
+
+    def test_t3code_thread_id_and_codex_rollout_subagent_detection_and_token_usage_record(self):
+        from dataclasses import FrozenInstanceError
+
+        # HarnessFacets are frozen and expose 2026-12 pinned versions.
+        self.assertEqual((antigravity.FACETS.pinned_version, codex.FACETS.pinned_version, claude.FACETS.pinned_version),
+                         ("1.6.3", "0.179.0", "2.1.299"))
+        with self.assertRaises(FrozenInstanceError):
+            codex.FACETS.pinned_version = "0.0.0"
+
+        # T3CODE_THREAD_ID=thread:delegated-task:* silences Antigravity & Codex subagents without touching sessions,
+        # while non-delegated T3CODE_THREAD_ID values do not silence main threads.
+        self.write(antigravity_lines(FINAL))
+        os.environ["T3CODE_THREAD_ID"] = "thread:delegated-task:child-42"
+        try:
+            self.assertEqual(self.agy_hook("SessionStart", conversationId="t3-sub-agy"), {})
+            self.assertEqual(self.agy_hook("PreInvocation", conversationId="t3-sub-agy"), {})
+            self.assertEqual(self.hook(codex, "SessionStart", session_id="t3-sub-cx"), {})
+            # PreCompact enforcement still applies to subagents in autoresearch mode.
+            self.on("autoresearch")
+            self.assertFalse(self.hook(codex, "PreCompact", session_id="t3-sub-cx")["continue"])
+        finally:
+            os.environ["T3CODE_THREAD_ID"] = "thread:main-root-1"
+        self.assertFalse(policy.session_path(self.runtime, "t3-sub-agy", "antigravity").exists())
+        self.assertFalse(policy.session_path(self.runtime, "t3-sub-cx", "codex").exists())
+        self.assertIn("RESEARCH.md", self.agy_text("SessionStart", conversationId="t3-main-agy"))
+        os.environ.pop("T3CODE_THREAD_ID", None)
+
+        # Codex rollout head session_meta.payload.thread_source == "subagent" & top-level thread_source == "subagent".
+        self.on("rhizome")
+        for idx, meta in enumerate((
+            {"type": "session_meta", "payload": {"id": "w1", "thread_source": "subagent"}},
+            {"type": "session_meta", "thread_source": "subagent", "payload": {"id": "w2"}},
+        )):
+            sid = f"cx-meta-sub-{idx}"
+            tx = self.repo.parent / f"{sid}.jsonl"
+            tx.write_text(json.dumps(meta) + "\n" + "".join(json.dumps(x) + "\n" for x in codex_lines(FINAL)[1:]))
+            self.assertEqual(self.hook(codex, "SessionStart", session_id=sid, transcript_path=str(tx)), {})
+            self.assertTrue(policy.session(self.runtime, sid, "codex")["is_subagent"])
+            self.assertEqual(self.hook(codex, "PostToolUse", session_id=sid, transcript_path=str(tx)), {})
+
+        # Codex token_usage_record tolerance.
+        tx_rec = self.repo.parent / "cx-usage-record.jsonl"
+        tx_rec.write_text("\n".join(json.dumps(x) for x in [
+            {"type": "session_meta", "payload": {"id": "m1", "thread_source": "cli"}},
+            {"type": "event_msg", "timestamp": "2026-12-29T10:00:01Z",
+             "payload": {"type": "token_usage_record",
+                         "info": {"last_token_usage": {"total_tokens": FINAL}, "model_context_window": WINDOW}}},
+        ]) + "\n")
+        self.assertEqual(codex.read_usage(tx_rec),
+                         {"used": FINAL, "window": WINDOW, "observed_at": "2026-12-29T10:00:01Z"})
 
 
 if __name__ == "__main__":

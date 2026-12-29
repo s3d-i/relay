@@ -64,16 +64,20 @@ their input.
   `output_tokens`. relay sums the four from the last assistant line that is not a sidechain.
   Subagent records go to `<session_id>/subagents/agent-<id>.jsonl` with `isSidechain: true`.
 - Hooks also run inside subagents. Their events carry `agent_id` and `agent_type`, and the
-  parent's `session_id` and `transcript_path`. relay gives an event with `agent_id`
-  enforcement only: no reminder, no session state.
+  parent's `session_id` and `transcript_path`. relay gives an event with `agent_id` (or
+  `RELAY_ROLE=subagent` / `T3CODE_THREAD_ID=thread:delegated-task:*`) enforcement only: no
+  reminder, no session state. Main-thread state is stored under
+  `sessions/claude/<sha256[:24]>.json`.
 - `Agent` tool input fields: `prompt`, `description`, `subagent_type`, and optional `model`,
   `effort`, `isolation` and `name`. `subagent_type: "fork"` inherits the conversation;
   any other value, or none, starts a fresh context.
 - SessionStart `source` is one of startup, resume, clear, compact, fork. `additionalContext`
   from SessionStart, UserPromptSubmit and PostToolUse reaches the model; `systemMessage`
   reaches only the human.
-- After a real compaction, SessionStart fires with `source: compact`, the same `session_id`
-  and the same transcript. relay resets that session's context state on it.
+- After a real compaction, `SessionStart` fires with `source: compact`, the same `session_id`
+  and the same transcript (and `PostCompact`, if delivered, resets reminder state silently with
+  `fresh_after` so stale pre-compaction transcript lines are ignored and recovery text is never
+  duplicated).
 
 ## Instructions for the main thread
 
